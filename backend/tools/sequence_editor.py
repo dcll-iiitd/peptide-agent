@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import random
 
+from ..novelty import novelty_mode_on
 from ..rulebook import validate_sequence
 
 VALID_AA  = set("ACDEFGHIKLMNPQRSTVWY")
@@ -109,6 +110,48 @@ _CONSERVATIVE_SUBS = {
 }
 
 
+# NOVELTY_MODE=1 only. The legacy AMP_PAD constant below turned out to be a
+# second, independent reference-leak path (novelty_filter.md Phase 0): it is
+# used for every preset's short-sequence padding, not just AMP, and its
+# literal text ('GAFVGEIMNSKLLKAFVG') contains 'AFVGEIMNS' and 'KLLKAFVG' —
+# both literal substrings of backend.agent._AMP_REFS entries — so padding
+# alone (no RAG, no inject_reference_motif) was reproducing reference
+# fragments in ~11% of logged candidates (263/2387 in logs/generation_trace.log
+# contained 'AFVGEIMNS'). This builds padding by composition instead: pick a
+# charge/hydrophobic/neutral residue mix sized to the task's own ranges, then
+# deterministically shuffle so it isn't emitted as solid blocks (which would
+# just trip is_repetitive()/is_novel() a different way).
+def _composition_pad(length: int, charge_min: float, charge_max: float,
+                      hydro_min: float, hydro_max: float) -> str:
+    if length <= 0:
+        return ''
+
+    target_hydro  = (hydro_min + hydro_max) / 200.0
+    target_charge = (charge_min + charge_max) / 2.0
+
+    hydro_syms   = "AILMFWV"  # novelty.HYDRO_AA minus C (avoid stray disulfides in padding)
+    neutral_syms = "GSTNQ"
+    charge_sym   = 'K' if target_charge >= 0 else 'D'
+
+    n_charge = 1 if (abs(target_charge) > 0.5 and length > 3) else 0
+    n_hydro  = max(0, min(length - n_charge, round((length - n_charge) * target_hydro)))
+    n_neutral = max(0, length - n_charge - n_hydro)
+
+    pool = (
+        [charge_sym] * n_charge
+        + [hydro_syms[i % len(hydro_syms)] for i in range(n_hydro)]
+        + [neutral_syms[i % len(neutral_syms)] for i in range(n_neutral)]
+    )
+
+    # Fixed seed derived from the call's own inputs (not system randomness)
+    # so this stays fully deterministic/reproducible, matching the rest of
+    # this module's no-randomness-in-the-default-path style.
+    seed = f'pepforge-novelty-pad:{length}:{charge_min}:{charge_max}:{hydro_min}:{hydro_max}'
+    rng = random.Random(seed)
+    rng.shuffle(pool)
+    return ''.join(pool)
+
+
 def deterministic_edit(sequence: str, task: dict) -> str | None:
     """
     Apply length -> charge -> hydrophobicity fixes in sequence.
@@ -141,8 +184,12 @@ def deterministic_edit(sequence: str, task: dict) -> str | None:
     # the subsequent fix_hydrophobicity() pass then has to redo.
     if len(edited) < length_min:
         needed = target_length - len(edited)
-        AMP_PAD = 'GAFVGEIMNSKLLKAFVG'
-        edited = edited + (AMP_PAD * (needed // len(AMP_PAD) + 1))[:needed]
+        if novelty_mode_on():
+            pad = _composition_pad(needed, charge_min, charge_max, hydro_min, hydro_max)
+        else:
+            AMP_PAD = 'GAFVGEIMNSKLLKAFVG'
+            pad = (AMP_PAD * (needed // len(AMP_PAD) + 1))[:needed]
+        edited = edited + pad
 
     edited = fix_length(edited, target_length)
     edited = fix_charge(edited, target_charge, tolerance=1)

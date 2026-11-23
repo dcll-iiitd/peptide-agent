@@ -19,3 +19,6 @@ langchain-openai>=0.1.0
 langgraph-checkpoint-sqlite>=1.0.0
 fastmcp>=4.0.0
 
+# Tests
+pytest>=7.0.0
+
