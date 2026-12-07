@@ -10,7 +10,9 @@ claude_cache/
 .claude/
 logs/
 data/
+data/novelty_corpus/
 eval/**/*.json
 eval/clusters/
 eval/pools/
 eval/results/
+results/
