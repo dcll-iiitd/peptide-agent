@@ -28,12 +28,16 @@ from difflib import SequenceMatcher
 
 VALID_AA = set("ACDEFGHIKLMNPQRSTVWY")
 
-# PhD's definition (item 8, novelty_filter.md review): A, I, L, M, F, W, V, C.
-# Deliberately a distinct set from rulebook.HYDROPHOBIC_AAS /
-# prompt_builder._ANCHOR_HYDRO_AA / sequence_editor.HYDRO_AA (Phase 0 found
-# those three already disagree with each other) — this module never touches
-# those, it only uses this set for the novelty-mode-only code added here.
-HYDRO_AA = set("AILMFWVC")
+# PhD's definition (novelty_corpus.md decision, 2026-11-27 correction):
+# A, I, L, M, F, W, V -- no C, no Y. Supersedes novelty_filter.md's
+# A,I,L,M,F,W,V,C (item 8 of that review) now that the two disagree; safe to
+# change here because this set is only read by NOVELTY_MODE-only code in
+# this module (_composition_pad's novelty-mode branch, novelty_break,
+# shares_db_kmer's callers) -- never by the off-path or by any of
+# rulebook.HYDROPHOBIC_AAS / prompt_builder._ANCHOR_HYDRO_AA /
+# sequence_editor.HYDRO_AA, which this module still never touches and which
+# still disagree with this set and with each other (Phase 0 finding).
+HYDRO_AA = set("AILMFWV")
 CHARGE_AA = {'K': 1, 'R': 1, 'D': -1, 'E': -1}
 
 
@@ -88,6 +92,88 @@ def is_novel(seq: str, refs: list[str], max_run: int | None = None) -> bool:
         return True
     run, _ = shared_run_against(seq, refs)
     return len(run) < max_run
+
+
+def is_repetitive(seq: str) -> bool:
+    """A sequence dominated by one short repeating motif (e.g. a model
+    degenerating into "KLLKLLKLLKLLKLLKLLKLLK"-style padding) is trivial,
+    not a genuine candidate — same rejection class as an exact/RAG copy:
+    aggregate metrics like property_distribution/structural can reward this
+    without it being a real generation.
+
+    Moved here from backend/agent.py (same algorithm, unchanged) so
+    harness/graph.py's track_best_node can share one implementation instead
+    of duplicating it (novelty_filter.md Phase 2, item 3).
+
+    Checks every repeat-unit length from 4 to len(seq)//2 at every starting
+    position for the longest run of consecutive (tandem) repeats of that
+    unit; flags the sequence if any such run alone covers more than 60% of
+    the total sequence length."""
+    n = len(seq)
+    for unit_len in range(4, n // 2 + 1):
+        for start in range(n - unit_len + 1):
+            unit = seq[start:start + unit_len]
+            repeats = 1
+            pos = start + unit_len
+            while seq[pos:pos + unit_len] == unit:
+                repeats += 1
+                pos += unit_len
+            if unit_len * repeats > 0.6 * n:
+                return True
+    return False
+
+
+def is_copy_like(
+    seq: str,
+    reference: str = "",
+    rag_examples: list[dict] | None = None,
+    refs: list[str] | None = None,
+    max_run: int | None = None,
+) -> bool:
+    """Single copy-like/trivial-candidate guard used identically by
+    backend/agent.py (legacy path) and harness/graph.py's track_best_node
+    (harness path) — novelty_filter.md Phase 2, item 3's "one is_copy_like(seq)
+    used everywhere."
+
+    True if `seq` is any of:
+      - an exact copy of `reference`
+      - a verbatim copy of one of `rag_examples` (list of {"sequence": ...}
+        dicts, as returned by rag_retrieval_tool/search_similar_peptides)
+      - internally repetitive (is_repetitive)
+      - (only when `refs` is given AND NOVELTY_MODE is on) sharing a run
+        >= max_run with any reference in `refs` — callers decide whether to
+        pass `refs` at all based on novelty_mode_on(), so this function
+        itself staying silent on NOVELTY_MODE when refs=None keeps it safe
+        to call unconditionally without accidentally gating on the flag
+        twice.
+    """
+    if not seq:
+        return False
+
+    if reference and seq.strip().upper() == reference.strip().upper():
+        return True
+
+    if rag_examples:
+        seq_upper = seq.strip().upper()
+        for ex in rag_examples:
+            ex_seq = ex.get("sequence") if isinstance(ex, dict) else ex
+            if ex_seq and seq_upper == str(ex_seq).strip().upper():
+                return True
+
+    if is_repetitive(seq):
+        return True
+
+    if refs and novelty_mode_on() and not is_novel(seq, refs, max_run=max_run):
+        return True
+
+    # novelty_corpus.md Step E: the 9-mer database check (AMPSphere + our
+    # own dataset) applies wherever NOVELTY_MODE applies, independent of
+    # whether a `refs` argument was given (it doesn't need one — it checks
+    # against the two on-disk indexes, not the reference/RAG set above).
+    if novelty_mode_on() and shares_db_kmer(seq)[0]:
+        return True
+
+    return False
 
 
 def max_pairwise_identity(seq: str, kept: list[str]) -> float:
@@ -219,11 +305,238 @@ def novelty_break(sequence: str, refs: list[str], task: dict, max_run: int | Non
     return ''.join(seq_list)
 
 
+# == Step E: 9-mer database check (novelty_corpus.md) ========================
+# Supersedes the NOVELTY_CHECK_DB/is_novel_against_db 7-mer check below
+# (novelty_corpus.md: "Where novelty_filter.md and this file disagree, this
+# file wins") -- that function is left in place rather than deleted (still
+# used by scripts/generate_novel_batch.py until Step H updates it), but
+# is_copy_like no longer calls it; shares_db_kmer is the real check now,
+# always applied whenever NOVELTY_MODE is on (no separate opt-in flag).
+
+_DB_K_DEFAULT = 9
+_DB_AA_ORDER = "ACDEFGHIKLMNPQRSTVWY"  # must match scripts/build_novelty_index.py's AA_ORDER
+_DB_AA_CODE = {aa: i for i, aa in enumerate(_DB_AA_ORDER)}
+
+# Source order (PhD correction, 2026-11-27): dataset first, AMPSphere
+# second. shares_db_kmer logs only the first-matching source per the order
+# below, plus a separate bool for whether the other source also matches.
+_DB_SOURCES = ["dataset", "ampsphere"]
+_DB_INDEX_DIR_DEFAULT = "data/novelty_corpus/index"
+_DB_AMPSPHERE_FASTA_DEFAULT = "data/novelty_corpus/fasta/ampsphere.faa"
+_DB_DATASET_JSONL_DEFAULT = "data/peptides_with_length.jsonl"
+
+_db_indexes: dict | None = None  # lazily loaded, cached; {} means "unavailable"
+
+
+def _db_k() -> int:
+    return int(os.environ.get("NOVELTY_DB_K", str(_DB_K_DEFAULT)))
+
+
+def _pack_kmer_db(kmer: str) -> int | None:
+    """Same 5-bit/residue packing as scripts/build_novelty_index.py's
+    pack_kmer -- kept in sync manually (duplicated, not imported, so this
+    module has no dependency on scripts/). Returns None if any character
+    isn't one of the 20 standard AAs."""
+    value = 0
+    for ch in kmer:
+        code = _DB_AA_CODE.get(ch)
+        if code is None:
+            return None
+        value = (value << 5) | code
+    return value
+
+
+def _db_valid_runs(seq: str):
+    """Split seq (already uppercased) into maximal runs of standard-AA-only
+    characters -- same break policy used when the index was built."""
+    run: list[str] = []
+    for ch in seq:
+        if ch in VALID_AA:
+            run.append(ch)
+        else:
+            if run:
+                yield "".join(run)
+                run = []
+    if run:
+        yield "".join(run)
+
+
+def _load_db_indexes() -> dict:
+    global _db_indexes
+    if _db_indexes is not None:
+        return _db_indexes
+
+    try:
+        import numpy as np
+    except ImportError:
+        _db_indexes = {}
+        return _db_indexes
+
+    index_dir = os.environ.get("NOVELTY_DB_INDEX_DIR", _DB_INDEX_DIR_DEFAULT)
+    loaded = {}
+    for source in _DB_SOURCES:
+        path = os.path.join(index_dir, f"{source}_9mer.npy")
+        if not os.path.exists(path):
+            continue
+        try:
+            # mmap_mode="r": per novelty_corpus.md Step D, these arrays
+            # (up to ~20M int64 entries for AMPSphere) are meant to be
+            # memory-mapped at query time, not loaded fully into RAM.
+            loaded[source] = np.load(path, mmap_mode="r")
+        except Exception:
+            continue
+    _db_indexes = loaded
+    return _db_indexes
+
+
+def _first_accession_for_kmer(source: str, kmer: str) -> str | None:
+    """Step D's 'recover accession/header for a hit' capability: a second
+    pass over the source's sequences for an exact k-mer (case-insensitive),
+    returning the first opaque accession/header string that contains it.
+    Lazy -- only called once per actual hit from shares_db_kmer, never for
+    the bulk per-kmer scan (same 'only for rejected candidates' note Step D
+    gives for this)."""
+    kmer = kmer.upper()
+    try:
+        if source == "ampsphere":
+            path = os.environ.get("NOVELTY_AMPSPHERE_FASTA", _DB_AMPSPHERE_FASTA_DEFAULT)
+            if not os.path.exists(path):
+                return None
+            header = None
+            seq_parts: list[str] = []
+            with open(path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.rstrip("\n")
+                    if not line:
+                        continue
+                    if line.startswith(">"):
+                        if header is not None and kmer in "".join(seq_parts).upper():
+                            return header
+                        header = line
+                        seq_parts = []
+                    else:
+                        seq_parts.append(line)
+                if header is not None and kmer in "".join(seq_parts).upper():
+                    return header
+            return None
+
+        if source == "dataset":
+            path = os.environ.get("NOVELTY_DATASET_JSONL", _DB_DATASET_JSONL_DEFAULT)
+            if not os.path.exists(path):
+                return None
+            with open(path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except Exception:
+                        continue
+                    seq = row.get("sequence", "")
+                    if seq and kmer in seq.upper():
+                        return str(row.get("task_id", ""))
+            return None
+    except Exception:
+        return None
+    return None
+
+
+def db_rejects(seq: str, source: str, k: int | None = None) -> bool:
+    """Fast boolean-only check (no accession lookup) for one specific
+    source -- used by Step F's calibration script to measure chance-
+    rejection rate per source/k without paying shares_db_kmer's second-pass
+    accession-lookup cost on every hit. Fails open (False) if numpy/the
+    index for `source` isn't available, or seq is too short."""
+    if k is None:
+        k = _db_k()
+    if not seq or len(seq) < k:
+        return False
+
+    indexes = _load_db_indexes()
+    arr = indexes.get(source)
+    if arr is None or len(arr) == 0:
+        return False
+
+    import numpy as np
+
+    seq_upper = seq.upper()
+    for run in _db_valid_runs(seq_upper):
+        for i in range(len(run) - k + 1):
+            kmer = run[i : i + k]
+            packed = _pack_kmer_db(kmer)
+            if packed is None:
+                continue
+            pos = np.searchsorted(arr, packed)
+            if pos < len(arr) and arr[pos] == packed:
+                return True
+    return False
+
+
+def shares_db_kmer(seq: str, k: int | None = None) -> tuple[bool, str | None, str | None, str | None, bool]:
+    """Checks `seq` against the two 9-mer database indexes built by
+    scripts/build_novelty_index.py (novelty_corpus.md Step D).
+
+    Scans seq's k-mers in order (honoring the same uppercase + break-at-
+    non-standard-residue policy used to build the index); for the first
+    k-mer that hits either index, checks sources in order dataset-then-
+    AMPSphere and returns on the first hit.
+
+    Returns (hit, source, accession, kmer, also_in_other_source):
+      - hit: whether any k-mer matched either source
+      - source: which source matched first ("dataset" or "ampsphere")
+      - accession: the opaque accession/header string containing that
+        k-mer in `source` (second-pass lookup, only computed on a hit)
+      - kmer: the literal matched k-mer substring
+      - also_in_other_source: whether the SAME k-mer is also present in
+        the source that didn't win -- a plain bool, not a second accession
+        lookup (PhD correction, 2026-11-27: "log the first matching
+        source... and also record whether the other source matches too")
+
+    k defaults to NOVELTY_DB_K (default 9). Fails open — returns
+    (False, None, None, None, False) — if numpy or the index files aren't
+    available, or seq is empty/shorter than k. Never blocks generation.
+    """
+    if k is None:
+        k = _db_k()
+    no_hit = (False, None, None, None, False)
+    if not seq or len(seq) < k:
+        return no_hit
+
+    indexes = _load_db_indexes()
+    if not indexes:
+        return no_hit
+
+    import numpy as np
+
+    seq_upper = seq.upper()
+    for run in _db_valid_runs(seq_upper):
+        for i in range(len(run) - k + 1):
+            kmer = run[i : i + k]
+            packed = _pack_kmer_db(kmer)
+            if packed is None:
+                continue
+            for source in _DB_SOURCES:
+                arr = indexes.get(source)
+                if arr is None or len(arr) == 0:
+                    continue
+                pos = np.searchsorted(arr, packed)
+                if pos < len(arr) and arr[pos] == packed:
+                    other_source = next((s for s in _DB_SOURCES if s != source), None)
+                    other_hit = False
+                    other_arr = indexes.get(other_source) if other_source else None
+                    if other_arr is not None and len(other_arr) > 0:
+                        pos2 = np.searchsorted(other_arr, packed)
+                        other_hit = bool(pos2 < len(other_arr) and other_arr[pos2] == packed)
+                    accession = _first_accession_for_kmer(source, kmer)
+                    return True, source, accession, kmer, other_hit
+    return no_hit
+
+
 # == Optional k-mer database check (NOVELTY_CHECK_DB=1, default off) ========
-# Phase 1 spec: "Measure how many generated candidates this rejects before
-# enabling it by default" is Phase 3/verification work (out of scope for
-# this change) — this is wired as an available, flag-gated function only,
-# not called from is_copy_like/novelty_break/agent.py/graph.py yet.
+# Superseded by shares_db_kmer above (novelty_corpus.md Step E) -- left in
+# place only because scripts/generate_novel_batch.py still calls it; Step H
+# will switch the batch script to shares_db_kmer and this becomes dead code.
 
 _KMER_K = 7
 _KMER_INDEX_PATH = os.environ.get("PEPTIDE_KMER_INDEX_PATH", "data/peptide_kmer_index.npy")

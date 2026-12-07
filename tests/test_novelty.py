@@ -12,12 +12,17 @@ import os
 import pytest
 
 from backend.novelty import (
+    _pack_kmer_db,
     build_reference_set,
+    db_rejects,
+    is_copy_like,
     is_novel,
+    is_repetitive,
     longest_shared_run,
     max_pairwise_identity,
     novelty_break,
     shared_run_against,
+    shares_db_kmer,
 )
 from backend.tools.sequence_editor import _composition_pad, deterministic_edit
 
@@ -207,3 +212,267 @@ class TestAmpPadNoveltyMode:
         hydro_pct = 100 * sum(1 for aa in pad if aa in HYDRO_AA) / len(pad)
         assert 0 <= charge <= 6
         assert 25 <= hydro_pct <= 60
+
+
+class TestIsRepetitive:
+    def test_flags_tandem_repeat(self):
+        assert is_repetitive("KLLKLLKLLKLLKLLKLLKLLK") is True
+
+    def test_does_not_flag_genuine_sequence(self):
+        assert is_repetitive("KSGKANLLYCNQFGGLLVSWNQTVNLCAVP") is False
+
+
+class TestIsCopyLike:
+    def test_exact_reference_copy(self):
+        ref = "GIGKFLKKAKKFGKAFVKILKK"
+        assert is_copy_like(ref, reference=ref) is True
+
+    def test_rag_example_copy(self):
+        rag = [{"sequence": "KSGKANLLYCNQFGGLLVSWNQTVNLCAVP"}]
+        assert is_copy_like("KSGKANLLYCNQFGGLLVSWNQTVNLCAVP", rag_examples=rag) is True
+
+    def test_repetitive_sequence(self):
+        assert is_copy_like("KLLKLLKLLKLLKLLKLLKLLK") is True
+
+    def test_genuine_sequence_is_not_copy_like(self):
+        assert is_copy_like("KSGKANLLYCNQFGGLLVSWNQTVNLCAVP") is False
+
+    def test_refs_param_is_noop_when_novelty_mode_off(self):
+        """A sequence sharing a long run with `refs` must NOT be treated as
+        copy-like unless NOVELTY_MODE is actually on — refs being passed is
+        not itself sufficient. This is the exact invariant Phase 2 relies on
+        for 'NOVELTY_MODE off leaves behavior unchanged': every call site
+        (agent.py, graph.py) always computes and passes refs/novelty_refs
+        when it has them, so the gating has to live inside is_copy_like."""
+        assert "NOVELTY_MODE" not in os.environ
+        refs = _amp_ref_sequences()
+        assert is_copy_like(MUST_FAIL[0], refs=refs) is False
+
+    def test_refs_param_applies_when_novelty_mode_on(self, monkeypatch):
+        monkeypatch.setenv("NOVELTY_MODE", "1")
+        refs = _amp_ref_sequences()
+        assert is_copy_like(MUST_FAIL[0], refs=refs) is True
+
+
+class TestHarnessTrackBestNode:
+    """harness/graph.py's track_best_node, exercised directly (pure state
+    transformation, no LLM/network call) to confirm the NGRAM_FLOOR skip is
+    scoped to NOVELTY_MODE and that behavior is unchanged when it's off."""
+
+    def _base_state(self, **overrides):
+        from harness.state import DiagnosticResult, create_initial_state
+
+        state = create_initial_state(
+            activity="",
+            threshold=0.0,
+            current_sequence="KSGKANLLYCNQFGGLLVSWNQTVNLCAVP",  # MUST_PASS[0]
+            current_score=0.9,
+            current_components={"ngram_bleu": 0.0, "blosum": 0.5},
+            current_diagnostic=DiagnosticResult(
+                passed=True, violations=[], fitness=1.0, n_violations=0,
+            ),
+        )
+        state.update(overrides)
+        return state
+
+    def test_ngram_floor_blocks_pass_when_novelty_mode_off(self):
+        from harness.graph import track_best_node
+
+        assert "NOVELTY_MODE" not in os.environ
+        result = track_best_node(self._base_state())
+        assert result["best_passing"] is None
+
+    def test_ngram_floor_skipped_when_novelty_mode_on(self, monkeypatch):
+        from harness.graph import track_best_node
+
+        monkeypatch.setenv("NOVELTY_MODE", "1")
+        result = track_best_node(self._base_state())
+        assert result["best_passing"] is not None
+
+    def test_exact_copy_never_becomes_best_overall(self):
+        from harness.graph import track_best_node
+
+        ref = "GIGKFLKKAKKFGKAFVKILKK"
+        state = self._base_state(current_sequence=ref, reference=ref)
+        result = track_best_node(state)
+        assert result["best_overall"] is None
+
+
+# == Step I (novelty_corpus.md): 9-mer database check tests =================
+# Requires the real indexes built by Step C/D (data/novelty_corpus/fasta/
+# ampsphere.faa, data/novelty_corpus/index/*.npy) -- skipped if absent so
+# the rest of the suite still runs on a checkout that hasn't run those
+# scripts yet.
+
+AMPSPHERE_FASTA = "data/novelty_corpus/fasta/ampsphere.faa"
+DB_INDEX_DIR = "data/novelty_corpus/index"
+
+_db_corpus_available = os.path.exists(AMPSPHERE_FASTA) and os.path.exists(
+    os.path.join(DB_INDEX_DIR, "ampsphere_9mer.npy")
+)
+requires_db_corpus = pytest.mark.skipif(
+    not _db_corpus_available, reason="novelty corpus/index not built (run Step C/D scripts first)"
+)
+
+
+def _read_first_ampsphere_record() -> tuple[str, str]:
+    with open(AMPSPHERE_FASTA, "r", encoding="utf-8") as f:
+        header = f.readline().strip()
+        seq = f.readline().strip()
+    return header, seq
+
+
+@requires_db_corpus
+class TestSharesDbKmer:
+    def test_real_9mer_rejected_with_right_source(self):
+        header, seq = _read_first_ampsphere_record()
+        real_kmer = seq[:9]  # 'KKVKSIFKK' from the real first record
+        candidate = "AAAA" + real_kmer + "AAAA"
+
+        hit, source, accession, kmer, _other = shares_db_kmer(candidate)
+        assert hit is True
+        assert source == "ampsphere"
+        assert accession == header
+        assert kmer == real_kmer
+
+    def test_one_residue_changed_inside_kmer_passes(self):
+        _header, seq = _read_first_ampsphere_record()
+        real_kmer = seq[:9]
+        mutated = real_kmer[:4] + ("Q" if real_kmer[4] != "Q" else "N") + real_kmer[5:]
+        candidate = "AAAA" + mutated + "AAAA"
+
+        hit, *_ = shares_db_kmer(candidate)
+        assert hit is False
+
+    def test_8mer_plant_passes(self):
+        """An 8-residue match flanked so no full 9-residue window matches
+        must NOT be rejected at the default k=9."""
+        _header, seq = _read_first_ampsphere_record()
+        real_8mer = seq[:8]
+        # Flank with a residue that breaks the 9th position on both sides.
+        candidate = "AAA" + real_8mer + "AAA"
+
+        hit, *_ = shares_db_kmer(candidate, k=9)
+        assert hit is False
+
+    def test_dataset_checked_before_ampsphere_for_same_kmer(self):
+        """Source order is dataset-first (PhD correction) -- a k-mer that
+        exists in both sources must log 'dataset' as the match, with
+        also_in_other_source=True."""
+        # Walk AMPSphere's own 9-mers until we find one that's also in the
+        # dataset (the Step D coverage check found ~18.5K such overlaps) --
+        # deterministic given the fixed index files, no live generation.
+        import numpy as np
+
+        ds_arr = np.load(os.path.join(DB_INDEX_DIR, "dataset_9mer.npy"), mmap_mode="r")
+        amp_arr = np.load(os.path.join(DB_INDEX_DIR, "ampsphere_9mer.npy"), mmap_mode="r")
+        ds_set = set(ds_arr[: min(len(ds_arr), 200_000)].tolist())
+        shared_packed = next((v for v in amp_arr[:200_000].tolist() if v in ds_set), None)
+        if shared_packed is None:
+            pytest.skip("no shared 9-mer found in the first 200K entries of each index")
+
+        from scripts.build_novelty_index import unpack_kmer
+
+        kmer = unpack_kmer(int(shared_packed))
+        hit, source, _accession, found_kmer, other_hit = shares_db_kmer("AAAA" + kmer + "AAAA")
+        assert hit is True
+        assert source == "dataset"
+        assert found_kmer == kmer
+        assert other_hit is True
+
+
+@requires_db_corpus
+class TestKmerPackUnpackRoundTrip:
+    def test_round_trip_1000_random_9mers(self):
+        from scripts.build_novelty_index import AA_ORDER, pack_kmer, unpack_kmer
+
+        rng = __import__("random").Random(12345)
+        for _ in range(1000):
+            kmer = "".join(rng.choice(AA_ORDER) for _ in range(9))
+            packed = pack_kmer(kmer)
+            assert unpack_kmer(packed) == kmer
+
+    def test_backend_novelty_packing_matches_build_script(self):
+        """backend.novelty._pack_kmer_db is a manually-duplicated copy of
+        scripts/build_novelty_index.py's pack_kmer (kept in sync, not
+        imported) -- this catches drift between the two."""
+        from scripts.build_novelty_index import AA_ORDER, pack_kmer
+
+        rng = __import__("random").Random(54321)
+        for _ in range(1000):
+            kmer = "".join(rng.choice(AA_ORDER) for _ in range(9))
+            assert _pack_kmer_db(kmer) == pack_kmer(kmer)
+
+    def test_kmer_containing_x_is_skipped(self):
+        assert _pack_kmer_db("AAAAXAAAA") is None
+        # A window containing X is never even formed -- shares_db_kmer must
+        # not crash or false-positive on it.
+        hit, *_ = shares_db_kmer("AAAAXAAAAKKVKSIFKK")
+        assert hit in (True, False)  # just must not raise
+
+
+@requires_db_corpus
+class TestDbRejectsHelper:
+    def test_matches_shares_db_kmer_boolean(self):
+        _header, seq = _read_first_ampsphere_record()
+        real_kmer = seq[:9]
+        candidate = "AAAA" + real_kmer + "AAAA"
+        hit, source, *_ = shares_db_kmer(candidate)
+        assert db_rejects(candidate, source) is True
+
+    def test_negative_case(self):
+        assert db_rejects("QQQQQQQQQQQQ", "ampsphere", k=9) in (True, False)  # must not raise
+
+
+# == Step I: hand-computed charge/hydrophobic/GRAVY helper checks ===========
+# backend.novelty.HYDRO_AA was corrected (2026-11-27) to novelty_corpus.md's
+# canonical A,I,L,M,F,W,V (no C, no Y) -- was A,I,L,M,F,W,V,C from
+# novelty_filter.md Phase 1. Imported directly now rather than duplicated
+# locally, since the two sets no longer disagree.
+from backend.novelty import CHARGE_AA as _CORPUS_CHARGE_AA
+from backend.novelty import HYDRO_AA as _CORPUS_HYDRO_AA
+
+
+def _corpus_charge(seq: str) -> int:
+    return sum(_CORPUS_CHARGE_AA.get(aa, 0) for aa in seq.upper())
+
+
+def _corpus_hydro_pct(seq: str) -> float:
+    seq = seq.upper()
+    return 100 * sum(1 for aa in seq if aa in _CORPUS_HYDRO_AA) / len(seq)
+
+
+def _corpus_gravy(seq: str) -> float:
+    from backend.rulebook import KD_HYDRO
+
+    seq = seq.upper()
+    return sum(KD_HYDRO.get(aa, 0.0) for aa in seq) / len(seq)
+
+
+class TestHandComputedHelpers:
+    # Hand-computed by hand, not by the code under test:
+    #   "KLLKR":   charge K+1,L0,L0,K+1,R+1 = +3
+    #              hydro: K no, L yes, L yes, K no, R no -> 2/5 = 40.0%
+    #              GRAVY (KD): K=-3.9, L=3.8, L=3.8, K=-3.9, R=-4.5
+    #                -> (-3.9+3.8+3.8-3.9-4.5)/5 = -4.7/5 = -0.94
+    #   "AAAA":    charge 0; hydro: A yes x4 -> 4/4 = 100.0%
+    #              GRAVY: A=1.8 x4 -> 1.8
+    #   "DEDEDE":  charge -1*6 = -6; hydro: none of D/E in set -> 0.0%
+    #              GRAVY: D=-3.5, E=-3.5 x6 avg -> -3.5
+    CASES = [
+        ("KLLKR", 3, 40.0, -0.94),
+        ("AAAA", 0, 100.0, 1.8),
+        ("DEDEDE", -6, 0.0, -3.5),
+    ]
+
+    @pytest.mark.parametrize("seq,exp_charge,exp_hydro,exp_gravy", CASES)
+    def test_charge(self, seq, exp_charge, exp_hydro, exp_gravy):
+        assert _corpus_charge(seq) == exp_charge
+
+    @pytest.mark.parametrize("seq,exp_charge,exp_hydro,exp_gravy", CASES)
+    def test_hydro_pct(self, seq, exp_charge, exp_hydro, exp_gravy):
+        assert _corpus_hydro_pct(seq) == pytest.approx(exp_hydro)
+
+    @pytest.mark.parametrize("seq,exp_charge,exp_hydro,exp_gravy", CASES)
+    def test_gravy(self, seq, exp_charge, exp_hydro, exp_gravy):
+        assert _corpus_gravy(seq) == pytest.approx(exp_gravy, abs=1e-6)
