@@ -1,4 +1,4 @@
-# PepForge 🧬
+# PepForge
 
 An agentic AI system for generating novel bioactive peptide sequences.
 
