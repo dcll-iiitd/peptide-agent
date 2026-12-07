@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from . import models
+from .novelty import build_reference_set, is_copy_like, novelty_break, novelty_mode_on, shares_db_kmer
 from .rulebook import validate_sequence, rulebook_score, HYDROPHOBIC_AAS
 from .peptide_bleu import peptide_metric, score_components, ACTIVITY_WEIGHTS
 from .prompt_builder import build_prompt, get_system_prompt, _resolve_charge
@@ -135,7 +136,7 @@ VALID_AA_RE = re.compile(r'[ACDEFGHIKLMNPQRSTVWY]{4,}')
 # "ALWKALWPEPTIDEALWPEP" that pass every other filter because they're
 # already uppercase in the raw model output (the case-origin check in
 # extract_sequence only catches lowercase-origin English words, not this).
-_HALLUCINATION_WORDS = ("PEPTIDE", "SEQUENCE", "ANSWER", "EXPLANATION", "DESIGNED")
+_HALLUCINATION_WORDS = ("PEPTIDE", "SEQUENCE", "ANSWER", "EXPLANATION", "DESIGNED", "THINK")
 
 
 def has_word_pattern(seq: str) -> bool:
@@ -557,61 +558,32 @@ class PepForgeAgent:
                 score = None
             return validation, rb_score, comp, score
 
-        def is_exact_copy(seq: str) -> bool:
-            """An exact copy of the reference trivially scores 1.0 on every
-            PeptideBLEU component (every similarity metric is satisfied by
-            identity) — NGRAM_FLOOR/BLOSUM_FLOOR are minimum floors and can't
-            catch this, since identity maximizes rather than fails them.
-            Mirrors harness/graph.py's track_best_node() exact-copy guard,
-            which already exists for the harness path; this ports the same
-            check to the legacy path (anticopy_fix.md investigation)."""
-            return bool(effective_reference) and bool(seq) and seq.strip().upper() == effective_reference.strip().upper()
+        def _novelty_refs() -> list[str]:
+            # effective_reference + the preset's full canonical pool + every
+            # RAG example retrieved this run (not just the 3 kept in
+            # rag_sequences for display) — backend.novelty.build_reference_set.
+            # `rag_examples` is read via closure — populated once during
+            # ATTEMPT 1 (or left at its `[]` default for a prompt_override
+            # run).
+            return build_reference_set(effective_reference, activity_preset, rag_examples)
 
-        def is_repetitive(seq: str) -> bool:
-            """A sequence dominated by one short repeating motif (e.g. a
-            model degenerating into "KLLKLLKLLKLLKLLKLLKLLK"-style padding)
-            is trivial, not a genuine candidate — same rejection class as
-            an exact/RAG copy: aggregate metrics like property_distribution/
-            structural can reward this without it being a real generation.
-            Checks every repeat-unit length from 4 to len(seq)//2 at every
-            starting position for the longest run of consecutive (tandem)
-            repeats of that unit; flags the sequence if any such run alone
-            covers more than 60% of the total sequence length."""
-            n = len(seq)
-            for unit_len in range(4, n // 2 + 1):
-                for start in range(n - unit_len + 1):
-                    unit = seq[start:start + unit_len]
-                    repeats = 1
-                    pos = start + unit_len
-                    while seq[pos:pos + unit_len] == unit:
-                        repeats += 1
-                        pos += unit_len
-                    if unit_len * repeats > 0.6 * n:
-                        return True
-            return False
-
-        def is_rag_copy(seq: str) -> bool:
-            """RAG retrieval (ATTEMPT 1 only) shows up to 5 full literal
-            peptide sequences in the prompt ("Do NOT copy them directly...")
-            — advisory only, nothing previously checked whether the model
-            just copied one verbatim. Verified live (2026-10-14): it does,
-            and that copy was accepted as an apparently-legitimate high-
-            scoring candidate since is_exact_copy() only ever compared
-            against effective_reference, never against the RAG examples.
-            `rag_examples` is read via closure — populated once during
-            ATTEMPT 1 (or left at its `[]` default for a prompt_override
-            run, where this is always False)."""
-            if not seq or not rag_examples:
-                return False
-            seq_upper = seq.strip().upper()
-            return any(
-                seq_upper == str(ex.get('sequence', '')).strip().upper()
-                for ex in rag_examples
-                if ex.get('sequence')
+        def is_copy_like_here(seq: str) -> bool:
+            """Single copy-like/trivial-candidate guard shared with
+            harness/graph.py's track_best_node via backend.novelty.is_copy_like:
+            an exact reference copy, a verbatim RAG-example copy, an
+            internally repetitive sequence (e.g. a model degenerating into
+            "KLLKLLKLLKLLKLLKLLKLLK"-style padding), or — NOVELTY_MODE on
+            only — a sequence sharing a run >= NOVELTY_MAX_RUN with the
+            reference set. Any of these can trivially win selection on
+            aggregate metrics (identity maximizes every PeptideBLEU
+            component; property_distribution/structural reward repetition)
+            without being a genuine generation."""
+            return is_copy_like(
+                seq,
+                reference=effective_reference,
+                rag_examples=rag_examples,
+                refs=_novelty_refs() if novelty_mode_on() else None,
             )
-
-        def is_memorized_copy(seq: str) -> bool:
-            return is_exact_copy(seq) or is_rag_copy(seq)
 
         def is_passed(score, comp, validation, seq: str = '') -> bool:
             ref_floor_ok = (
@@ -620,11 +592,16 @@ class PepForgeAgent:
                     and comp.get('blosum', 1.0) >= BLOSUM_FLOOR)
             )
             return (
-                validation['valid']
+                # .get, not ['valid']: best_validation stays {} for the whole
+                # call when ATTEMPT 1's sequence is copy-like and no later
+                # edit iteration ever becomes a genuine (non-copy) true-best
+                # improvement -- this is called unconditionally every edit
+                # iteration (line ~1141), so a bare ['valid'] KeyErrors in
+                # that case. Missing/empty validation -> treat as not valid.
+                validation.get('valid', False)
                 and (score is None or score >= threshold)
                 and ref_floor_ok
-                and not is_memorized_copy(seq)
-                and not is_repetitive(seq)
+                and not is_copy_like_here(seq)
             )
 
         best_passing_result: Optional[AgentResult] = None   # rulebook-valid, by score
@@ -653,13 +630,11 @@ class PepForgeAgent:
             # `trace` above for debugging, but is never eligible to become the
             # best-overall/best-passing result — otherwise it would trivially
             # win on PeptideBLEU (1.0 on every component) and rulebook-validity
-            # alike, defeating the actual objective of novel generation. Also
-            # covers a verbatim RAG-example copy (is_rag_copy), the same
-            # memorization failure via a second exposure path, and a
-            # sequence dominated by one short repeating motif (is_repetitive)
-            # — not memorized from anywhere, but equally not a genuine
-            # generation.
-            copy_candidate = is_memorized_copy(seq) or is_repetitive(seq)
+            # alike, defeating the actual objective of novel generation. Same
+            # treatment for a verbatim RAG-example copy, a sequence dominated
+            # by one short repeating motif, and (NOVELTY_MODE on) a sequence
+            # sharing a long run with the reference set — is_copy_like_here().
+            copy_candidate = is_copy_like_here(seq)
             overall_bleu = best_overall_result.score if best_overall_result is not None else -1.0
             if not copy_candidate and (
                 best_overall_result is None
@@ -853,7 +828,7 @@ class PepForgeAgent:
             # edit_base_score are set unconditionally regardless — the edit
             # loop needs the copy as its starting point precisely so it can
             # mutate away from it.
-            if not is_memorized_copy(seq) and not is_repetitive(seq):
+            if not is_copy_like_here(seq):
                 best_sequence, best_score = seq, score
                 best_rb_score, best_components, best_validation = rb_score, comp, validation
             edit_base_sequence, edit_base_score = seq, score
@@ -868,6 +843,7 @@ class PepForgeAgent:
                 reference_used=reference_used, threshold=threshold,
                 next_prompt="", mode='generate', weakest='',
                 ngram_floor=NGRAM_FLOOR, blosum_floor=BLOSUM_FLOOR,
+                db_hit=shares_db_kmer(seq) if novelty_mode_on() else None,
             )
 
             if passed:
@@ -1055,8 +1031,10 @@ class PepForgeAgent:
                 # literal subsequence overlap with the reference (ngram_bleu
                 # stuck at 0 is otherwise very hard for the LLM edit to fix
                 # reliably) — scored and compared like every other candidate,
-                # so it only wins if it's actually competitive.
-                if effective_reference:
+                # so it only wins if it's actually competitive. Skipped under
+                # NOVELTY_MODE: this is exactly the literal-copy mechanism the
+                # novelty filter exists to prevent (novelty_filter.md Phase 0).
+                if effective_reference and not novelty_mode_on():
                     try:
                         motif_seq = inject_reference_motif(
                             edit_base_sequence, effective_reference, target_length,
@@ -1066,6 +1044,20 @@ class PepForgeAgent:
                             candidates.append(('motif_inject', motif_seq, motif_score, motif_rb, motif_comp, motif_val))
                     except Exception as exc:
                         logger.warning("[A%d] motif injection candidate failed: %s", attempt_num, exc)
+
+                # NOVELTY_MODE candidate: if edit_base_sequence shares a run
+                # >= NOVELTY_MAX_RUN with the reference set, deterministically
+                # break it (BLOSUM-conservative substitutions inside the run,
+                # charge/hydro kept in range) — scored like every other
+                # candidate here, not assumed to win.
+                if novelty_mode_on():
+                    try:
+                        nb_seq = novelty_break(edit_base_sequence, _novelty_refs(), task)
+                        if nb_seq != edit_base_sequence and is_fully_valid(nb_seq):
+                            nb_val, nb_rb, nb_comp, nb_score = score_candidate(nb_seq)
+                            candidates.append(('novelty_break', nb_seq, nb_score, nb_rb, nb_comp, nb_val))
+                    except Exception as exc:
+                        logger.warning("[A%d] novelty_break candidate failed: %s", attempt_num, exc)
 
                 if not candidates:
                     # Only reachable if edit_base_sequence somehow failed
@@ -1086,12 +1078,11 @@ class PepForgeAgent:
                     # tied at the floor), max() just picks among them and
                     # the unchanged-sequence/edit_stuck path below detects
                     # no real progress was made, same as any other no-op.
-                    # Covers both an exact reference copy and a verbatim
-                    # RAG-example copy — same memorization failure, two
-                    # exposure paths — plus a short-motif repetition
-                    # (is_repetitive), a different but equally trivial
-                    # degenerate candidate.
-                    if is_memorized_copy(c_seq) or is_repetitive(c_seq):
+                    # Covers an exact reference copy, a verbatim RAG-example
+                    # copy, a short-motif repetition, and (NOVELTY_MODE on) a
+                    # long shared run with the reference set — all via the
+                    # single is_copy_like_here() guard.
+                    if is_copy_like_here(c_seq):
                         return (float('-inf'), float('-inf'))
                     return (s if s is not None else -1.0, rb)
 
@@ -1100,15 +1091,14 @@ class PepForgeAgent:
                 # True-best update: strictly monotonic, unaffected by the escape
                 # mechanism below. No reference: judge by rulebook_score instead
                 # of PeptideBLEU (score stays None for every candidate otherwise).
-                # is_memorized_copy(w_seq) guard: cand_key already keeps a copy
-                # from winning whenever any non-copy candidate exists, but in
-                # the pathological case where every candidate this iteration is
-                # a copy, w_seq itself could be one — never let it become the
-                # true best regardless (belt-and-suspenders with track_best()'s
-                # own exclusion below).
+                # is_copy_like_here(w_seq) guard: cand_key already keeps a
+                # copy from winning whenever any non-copy candidate exists,
+                # but in the pathological case where every candidate this
+                # iteration is a copy, w_seq itself could be one — never let
+                # it become the true best regardless (belt-and-suspenders
+                # with track_best()'s own exclusion below).
                 improved_true_best = (
-                    not is_memorized_copy(w_seq)
-                    and not is_repetitive(w_seq)
+                    not is_copy_like_here(w_seq)
                     and (
                         ((w_score if w_score is not None else -1.0)
                          > (best_score if best_score is not None else -1.0))
@@ -1182,6 +1172,7 @@ class PepForgeAgent:
                     reference_used=reference_used, threshold=threshold,
                     next_prompt="", mode=mode, weakest=weakest,
                     ngram_floor=NGRAM_FLOOR, blosum_floor=BLOSUM_FLOOR,
+                    db_hit=shares_db_kmer(edit_base_sequence) if novelty_mode_on() else None,
                 )
 
                 if passed:
