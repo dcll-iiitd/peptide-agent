@@ -129,7 +129,7 @@ def _composition_pad(length: int, charge_min: float, charge_max: float,
     target_hydro  = (hydro_min + hydro_max) / 200.0
     target_charge = (charge_min + charge_max) / 2.0
 
-    hydro_syms   = "AILMFWV"  # novelty.HYDRO_AA minus C (avoid stray disulfides in padding)
+    hydro_syms   = "AILMFWV"  # == novelty.HYDRO_AA (A,I,L,M,F,W,V -- novelty_corpus.md, no C/Y)
     neutral_syms = "GSTNQ"
     charge_sym   = 'K' if target_charge >= 0 else 'D'
 
@@ -387,11 +387,23 @@ def build_edit_prompt(
     # (mirrors the fragment-hint pattern already used in prompt_builder.py's
     # build_feedback_entry() for the same failure mode).
     if override_instruction is None and reference and components.get("ngram_bleu", 1.0) < 0.05:
-        motif = reference[:6]
-        instruction += (
-            f' Your sequence shares no common subsequence with the reference '
-            f'peptide — work this literal fragment in somewhere: "{motif}".'
-        )
+        if novelty_mode_on():
+            # NOVELTY_MODE: do not ask the model to reproduce a literal
+            # reference fragment — that is exactly the leak novelty_filter.md
+            # Phase 0 diagnosed. Ask it to raise n-gram overlap by varying
+            # residue order/motif *style* instead of copying text verbatim.
+            instruction += (
+                ' Your sequence shares no common subsequence with the reference '
+                'peptide. Improve n-gram similarity by reusing the SAME TYPES of '
+                'residues in a SIMILAR ORDER as the reference, without copying '
+                'any contiguous fragment of it verbatim.'
+            )
+        else:
+            motif = reference[:6]
+            instruction += (
+                f' Your sequence shares no common subsequence with the reference '
+                f'peptide — work this literal fragment in somewhere: "{motif}".'
+            )
 
     # A rulebook length violation is otherwise invisible to this prompt when
     # a reference exists — components (PeptideBLEU) drives instruction

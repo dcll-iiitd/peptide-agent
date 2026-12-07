@@ -165,6 +165,7 @@ class TraceLogger:
         weakest: str = "",
         ngram_floor: float = 0.35,
         blosum_floor: float = 0.35,
+        db_hit: tuple | None = None,
     ) -> None:
         ts     = _now()
         prompt = self._pending_prompt
@@ -320,6 +321,20 @@ class TraceLogger:
                 lines.append(f"  [{i}] {issue}")
         else:
             lines.append("RULEBOOK ISSUES (0): none")
+
+        # novelty_corpus.md Step E: db_hit is shares_db_kmer()'s 5-tuple
+        # (hit, source, accession, kmer, also_in_other_source), passed by
+        # the caller only when NOVELTY_MODE is on -- None otherwise, so
+        # this block is silent (no behavior/output change) when the flag
+        # is off.
+        if db_hit is not None:
+            hit, source, accession, kmer, other_hit = db_hit
+            lines += ["", "DATABASE 9-MER CHECK (NOVELTY_MODE)"]
+            if hit:
+                lines.append(f"  HIT: source={source}  accession={accession}  kmer={kmer}")
+                lines.append(f"  Also present in other source: {other_hit}")
+            else:
+                lines.append("  No hit against dataset or AMPSphere.")
 
         lines += ["", "FEEDBACK GENERATED FOR NEXT ITERATION"]
 

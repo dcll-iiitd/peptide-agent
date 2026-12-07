@@ -96,6 +96,29 @@ def rag_node(state: AgentState) -> dict:
     }
 
 
+def _apply_novelty_break(sequence: str, state: AgentState, task: dict) -> str:
+    """NOVELTY_MODE only: if `sequence` shares a run >= NOVELTY_MAX_RUN with
+    the reference set (effective reference + preset pool + every RAG
+    example), deterministically break it before the next score_node call.
+    No-op (returns sequence unchanged) when NOVELTY_MODE is off, or when
+    there's no reference material to compare against — same single
+    transformation applied after generate_node and after edit_node, no
+    candidate batch (novelty_filter.md Phase 2, item 4)."""
+    if not sequence:
+        return sequence
+
+    from backend.novelty import build_reference_set, novelty_break, novelty_mode_on
+
+    if not novelty_mode_on():
+        return sequence
+
+    refs = build_reference_set(state.get("reference", ""), _preset(state), state.get("rag_examples"))
+    if not refs:
+        return sequence
+
+    return novelty_break(sequence, refs, task)
+
+
 def generate_node(state: AgentState) -> dict:
     import re
 
@@ -181,6 +204,8 @@ def generate_node(state: AgentState) -> dict:
     if sequence and target_length:
         sequence = sequence[:target_length]
 
+    sequence = _apply_novelty_break(sequence, state, task)
+
     return {
         "current_sequence": sequence,
         "status": "scoring",
@@ -264,25 +289,24 @@ def track_best_node(state: AgentState) -> dict:
     # never eligible to become best_overall/best_passing, and always
     # counted as a non-improving ("stuck") lap so the edit_stuck escalation
     # tiers kick in on the next iteration instead of the run accepting it.
-    reference = state.get("reference", "")
-    is_exact_copy = bool(reference) and candidate.sequence.strip().upper() == reference.strip().upper()
+    #
+    # novelty_filter.md Phase 2, item 3: this now goes through
+    # backend.novelty.is_copy_like — the same exact-copy/RAG-copy check as
+    # before (verified live 2026-10-14, see the original bug-fix note this
+    # replaced), plus is_repetitive (newly ported here; previously only
+    # existed on the legacy backend/agent.py path) and, only when
+    # NOVELTY_MODE is on, the long-shared-run novelty check.
+    from backend.novelty import build_reference_set, is_copy_like, novelty_mode_on
 
-    # Bug fix: verified live (2026-10-14) — rag_node() shows up to 5 full
-    # literal peptide sequences in the Attempt-1 prompt ("Do NOT copy them
-    # directly..."), but that instruction is advisory only; nothing
-    # previously checked whether the model just copied one verbatim. The
-    # is_exact_copy guard above only ever compared against `reference`
-    # (the scoring target), never against the RAG examples, so a RAG copy
-    # sailed through as an apparently-legitimate high-scoring candidate.
-    # Same rejection treatment as is_exact_copy: recorded in `candidates`
-    # for trace/history, never eligible to become best_overall/best_passing.
-    rag_seqs = {
-        ex.get("sequence", "").strip().upper()
-        for ex in (state.get("rag_examples") or [])
-        if ex.get("sequence")
-    }
-    is_rag_copy = candidate.sequence.strip().upper() in rag_seqs
-    is_memorized_copy = is_exact_copy or is_rag_copy
+    reference = state.get("reference", "")
+    rag_examples = state.get("rag_examples") or []
+    novelty_refs = (
+        build_reference_set(reference, _preset(state), rag_examples)
+        if novelty_mode_on() else None
+    )
+    is_memorized_copy = is_copy_like(
+        candidate.sequence, reference=reference, rag_examples=rag_examples, refs=novelty_refs,
+    )
 
     prev_best_overall = state["best_overall"]
     if is_memorized_copy or (
@@ -298,8 +322,13 @@ def track_best_node(state: AgentState) -> dict:
 
     diagnostic = state["current_diagnostic"]
     components = state.get("current_components") or {}
+    # NOVELTY_MODE on: skip NGRAM_FLOOR specifically (novelty_filter.md
+    # Phase 2, item 3) — a floor that demands literal n-gram overlap with
+    # the reference contradicts the novelty objective. BLOSUM_FLOOR stays
+    # required either way; Phase 0 found no evidence it forces overlap the
+    # same way.
     clears_floors = (
-        components.get("ngram_bleu", 1.0) >= NGRAM_FLOOR
+        (novelty_mode_on() or components.get("ngram_bleu", 1.0) >= NGRAM_FLOOR)
         and components.get("blosum", 1.0) >= BLOSUM_FLOOR
     )
     passed = (
@@ -572,8 +601,11 @@ def edit_node(state: AgentState) -> dict:
     if edit_op.position:
         changed_positions = changed_positions + [edit_op.position]
 
+    final_sequence = edited if edited else state["current_sequence"]
+    final_sequence = _apply_novelty_break(final_sequence, state, task)
+
     return {
-        "current_sequence": edited if edited else state["current_sequence"],
+        "current_sequence": final_sequence,
         "last_edit_op": edit_op,
         "edit_history": state["edit_history"] + [edit_op],
         "changed_positions": changed_positions,
