@@ -16,3 +16,6 @@ eval/clusters/
 eval/pools/
 eval/results/
 results/
+scripts/*.log
+scripts/*.xlsx
+scripts/*.csv
