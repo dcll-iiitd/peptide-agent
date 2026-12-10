@@ -6,6 +6,20 @@ from __future__ import annotations
 
 import os
 
+from . import aa_tables
+
+
+def rag_example_hydro_pct(sequence: str) -> float:
+    """Hydrophobic % of a RAG example's own sequence, via
+    aa_tables.HYDROPHOBIC -- used instead of the example dict's stored
+    'hydro_pct' field (see Step D4 note at its call site in
+    _initial_prompt)."""
+    seq = sequence.upper()
+    if not seq:
+        return 0.0
+    return 100 * sum(1 for aa in seq if aa in aa_tables.HYDROPHOBIC) / len(seq)
+
+
 # Models observed reciting the standard prompt's own constraint text back
 # ("Alphabet: The alphabet must include...") instead of generating a
 # sequence — a different manifestation of the same chat_template-less
@@ -98,7 +112,12 @@ def _get_ranges(task: dict) -> tuple[int, int, int, int, int, int]:
 
 
 _ANCHOR_CHARGE_AA = {'K': 1, 'R': 1, 'D': -1, 'E': -1}
-_ANCHOR_HYDRO_AA = set('LIVFWMAYC')
+# Rulebook v3.0 Step D3: sourced from aa_tables.HYDROPHOBIC (A F I L M V W)
+# instead of the hand-written 'LIVFWMAYC' (which included Y and C). This
+# changes the computed ref_hydro number for any reference containing Y or
+# C -- the reference-anchor prompt hint text itself ("- Hydrophobic
+# fraction: {ref_hydro:.0f}%") is unchanged; only the number it reports.
+_ANCHOR_HYDRO_AA = aa_tables.HYDROPHOBIC
 
 
 def _initial_prompt(
@@ -164,11 +183,20 @@ def _initial_prompt(
         ]
         for i, ex in enumerate(rag_examples, 1):
             acts = ', '.join(ex.get('activities', [])) or 'none'
+            # Rulebook v3.0 Step D4: recompute hydro% from the example's own
+            # sequence via aa_tables.HYDROPHOBIC instead of printing the
+            # stored ex['hydro_pct'] -- that field comes from
+            # backend/rag/peptide_retriever.py's pre-built index, computed
+            # with the Y/C-inclusive 'LIVFWMAYC' set (deliberately left
+            # untouched there), so it overstates hydrophobicity for any
+            # example containing Y or C. The index/metadata themselves are
+            # not touched; only what this prompt displays.
+            ex_hydro_pct = rag_example_hydro_pct(ex['sequence'])
             rag_lines.append(
                 f"  Example {i}: {ex['sequence']}"
                 f"  [len={ex['length']}, "
                 f"charge={ex['charge']:+d}, "
-                f"hydro={ex['hydro_pct']:.0f}%, "
+                f"hydro={ex_hydro_pct:.0f}%, "
                 f"activity={acts}]"
             )
         rag_section = "\n".join(rag_lines) + "\n"

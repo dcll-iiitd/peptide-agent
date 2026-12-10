@@ -14,6 +14,7 @@ sys.path.append(os.path.join(os.path.dirname(__file__), "backend"))
 
 from peptide_bleu import peptide_metric, score_components
 from rulebook     import validate_sequence
+from aa_tables    import HYDROPHOBIC
 
 # =============================================================================
 # FILL IN YOUR SEQUENCES HERE
@@ -55,7 +56,11 @@ MODELS = ["our_agent", "claude", "chatgpt", "gemini"]
 # =============================================================================
 
 CHARGE_AA = {'K': 1, 'R': 1, 'D': -1, 'E': -1}
-HYDRO_AA  = set('LIVFWMAYC')
+# Rulebook v3.0 Step D3: sourced from aa_tables.HYDROPHOBIC instead of the
+# hand-written 'LIVFWMAYC' (which included Y and C) -- this only changes
+# the printed hy_str column below, never a pass/fail decision (rulebook()
+# calls validate_sequence() directly).
+HYDRO_AA  = HYDROPHOBIC
 VALID_AA  = set('ACDEFGHIKLMNPQRSTVWY')
 
 def is_valid(seq):

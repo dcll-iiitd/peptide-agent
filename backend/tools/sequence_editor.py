@@ -11,12 +11,18 @@ from __future__ import annotations
 
 import random
 
+from .. import aa_tables
 from ..novelty import novelty_mode_on
 from ..rulebook import validate_sequence
 
 VALID_AA  = set("ACDEFGHIKLMNPQRSTVWY")
 CHARGE_AA = {'K': 1, 'R': 1, 'D': -1, 'E': -1}
-HYDRO_AA  = set('LIVFWMAYC')
+# Rulebook v3.0 Step D3: sourced from aa_tables.HYDROPHOBIC instead of the
+# hand-written 'LIVFWMAYC' (which included Y and C) -- this changes the
+# computed hydro% that fix_hydrophobicity()/build_edit_prompt()/
+# escape_forced() all key off, for any working sequence containing Y or
+# C. No prompt or feedback wording changes; only the numbers.
+HYDRO_AA  = aa_tables.HYDROPHOBIC
 
 
 # == DETERMINISTIC FIXES ======================================================
@@ -129,7 +135,10 @@ def _composition_pad(length: int, charge_min: float, charge_max: float,
     target_hydro  = (hydro_min + hydro_max) / 200.0
     target_charge = (charge_min + charge_max) / 2.0
 
-    hydro_syms   = "AILMFWV"  # == novelty.HYDRO_AA (A,I,L,M,F,W,V -- novelty_corpus.md, no C/Y)
+    # Rulebook v3.0 Step D3: sourced from aa_tables.HYDROPHOBIC instead of
+    # the hand-written "AILMFWV" literal -- same 7 letters (A F I L M V W),
+    # content unchanged, only the source.
+    hydro_syms   = "".join(sorted(aa_tables.HYDROPHOBIC))
     neutral_syms = "GSTNQ"
     charge_sym   = 'K' if target_charge >= 0 else 'D'
 

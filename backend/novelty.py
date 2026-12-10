@@ -26,18 +26,20 @@ import json
 import os
 from difflib import SequenceMatcher
 
+from . import aa_tables
+
 VALID_AA = set("ACDEFGHIKLMNPQRSTVWY")
 
 # PhD's definition (novelty_corpus.md decision, 2026-11-27 correction):
 # A, I, L, M, F, W, V -- no C, no Y. Supersedes novelty_filter.md's
-# A,I,L,M,F,W,V,C (item 8 of that review) now that the two disagree; safe to
-# change here because this set is only read by NOVELTY_MODE-only code in
-# this module (_composition_pad's novelty-mode branch, novelty_break,
-# shares_db_kmer's callers) -- never by the off-path or by any of
-# rulebook.HYDROPHOBIC_AAS / prompt_builder._ANCHOR_HYDRO_AA /
-# sequence_editor.HYDRO_AA, which this module still never touches and which
-# still disagree with this set and with each other (Phase 0 finding).
-HYDRO_AA = set("AILMFWV")
+# A,I,L,M,F,W,V,C (item 8 of that review) now that the two disagree.
+# Rulebook v3.0 Step D3: sourced from aa_tables.HYDROPHOBIC (same 7
+# letters, A F I L M V W) instead of a hand-written literal -- the content
+# was already identical, only the source changed. This set is still only
+# read by NOVELTY_MODE-only code in this module (_composition_pad's
+# novelty-mode branch, novelty_break, shares_db_kmer's callers) -- never
+# by the off-path.
+HYDRO_AA = aa_tables.HYDROPHOBIC
 CHARGE_AA = {'K': 1, 'R': 1, 'D': -1, 'E': -1}
 
 
