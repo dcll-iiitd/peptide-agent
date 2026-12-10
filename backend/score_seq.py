@@ -6,15 +6,9 @@
 #   3. Get comparison table
 # ─────────────────────────────────────────────────────────────────────────────
 
-import sys
-import os
-
-# Add backend folder to path so metric.py and rulebook.py can be found
-sys.path.append(os.path.join(os.path.dirname(__file__), "backend"))
-
-from peptide_bleu import peptide_metric, score_components
-from rulebook     import validate_sequence
-from aa_tables    import HYDROPHOBIC
+from backend.peptide_bleu import peptide_metric, score_components
+from backend.rulebook     import validate_sequence
+from backend.aa_tables    import HYDROPHOBIC
 
 # =============================================================================
 # FILL IN YOUR SEQUENCES HERE
