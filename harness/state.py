@@ -23,9 +23,10 @@ class PeptideDescriptors:
     length_class: str
     # Rulebook v3.0 Step E finding 1: hydro_pct above is rounded to 1dp for
     # display (unchanged). The gate in harness/diagnostic.py must compare
-    # against the same 3dp-precision value backend/rulebook_updated_v3.py's
-    # check() uses, or a sequence at e.g. 50.01% displays as 50.0% and
-    # wrongly passes a <=50 bound here while correctly failing there.
+    # against the same 3dp-precision value backend/rulebook.py's
+    # validate_sequence() uses, or a sequence at e.g. 50.01% displays as
+    # 50.0% and wrongly passes a <=50 bound here while correctly failing
+    # there.
     # Defaulted so the existing PeptideDescriptors(**dict) call site in
     # harness/graph.py doesn't need to change.
     hydro_pct_precise: float = field(default=0.0)

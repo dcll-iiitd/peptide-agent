@@ -1,10 +1,14 @@
 """
-Tests for Rulebook v3.0 (Stage 1): backend/aa_tables.py,
-backend/rulebook_updated_v3.py, the legacy gate (backend/rulebook.py,
-Step D1b) and the harness gate (harness/diagnostic.py +
-harness/descriptor.py, Step D2b). See .claude/rulebook_v3.md Step E.
+Tests for new rulebook (Stage 1): backend/aa_tables.py, the merged
+backend/rulebook.py (Step D1b, Step D5 -- rulebook_updated_v3.py's
+bands/composition_flags no longer exist as a separate module, they were
+merged into backend/rulebook.py; Step D6 -- check()/RulebookResult/
+CriterionResult don't exist at all any more, folded directly into
+validate_sequence(), which is the only validation function) and the
+harness gate (harness/diagnostic.py + harness/descriptor.py, Step D2b).
+See .claude/rulebook_v3.md Step E.
 
-Run with: python -m pytest tests/test_rulebook_v3.py -v
+Run with: python -m pytest tests/test_rulebook.py -v
 """
 
 from __future__ import annotations
@@ -218,12 +222,11 @@ class TestReExports:
         assert KD_HYDRO == aa_tables.KD
 
     def test_charge_map_agrees_with_aa_tables(self):
-        # CHARGE_MAP is NOT a re-export (unlike HYDROPHOBIC_AAS/KD_HYDRO) --
-        # it's still a hand-written dict in backend/rulebook.py, used by
-        # validate_sequence's own net_charge computation (including the
-        # legacy single-value fallback's pass/fail decision), not merely
-        # for display. This test only asserts the two happen to agree
-        # today; it does not re-export or change CHARGE_MAP.
+        # CHARGE_MAP is a re-export (CHARGE_MAP = CHARGE in backend/rulebook.py),
+        # same as HYDROPHOBIC_AAS/KD_HYDRO -- not a separately hand-written
+        # dict any more. Used by validate_sequence's own net_charge
+        # computation (including the legacy single-value fallback's
+        # pass/fail decision), not merely for display.
         assert CHARGE_MAP == aa_tables.CHARGE
 
 
@@ -305,7 +308,7 @@ class TestGateParityBoundary:
                     f"hydro={pct}: legacy={v['valid']} "
                     f"(displayed hydro_percent={v['hydro_percent']}) "
                     f"harness={d.passed} (descriptor hydro_pct rounds to 1dp "
-                    f"vs rulebook_updated_v3.check()'s 3dp -- see report)")
+                    f"vs backend.rulebook.validate_sequence()'s 3dp -- see report)")
 
         for seq in self.INVALID_CASES:
             v = validate_sequence(seq, FULL_TASK)
@@ -321,7 +324,7 @@ class TestGateParityBoundary:
         (not just the cross-gate comparison above) -- must fail even
         though the *displayed* hydro_percent (rounded to 1dp) shows 50.0,
         because the pass/fail verdict is decided by
-        rulebook_updated_v3.check()'s internal 3dp-precision value."""
+        validate_sequence()'s own internal 3dp-precision value."""
         seq = self._hydro_seq(50.01)
         v = validate_sequence(seq, {"hydro_min": 30, "hydro_max": 50})
         assert v["hydro_percent"] == 50.0          # display rounds down

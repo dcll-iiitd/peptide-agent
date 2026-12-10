@@ -13,9 +13,17 @@ at both ends again (sir's 9 Dec correction), so _check_hydrophobicity's
 half-open `<` comparison and `>=` branch split from Step D2 are reverted
 back to `<=`/`>`. Poly-proline and cysteine parity are no longer
 violations -- they are advisory flags (Rule 10), computed by the same
-rulebook_updated_v3.composition_flags() the legacy gate uses, so the two
+backend.rulebook.composition_flags() the legacy gate uses, so the two
 gates report identical flag text. _check_activity_specific is deleted
 outright (old Rule 7), along with its ACTIVITY_CONSTRAINTS import.
+
+Step D5: backend/rulebook_updated_v3.py no longer exists as a separate
+module -- it was merged into backend/rulebook.py, which is now the
+single rulebook file. composition_flags is imported from there.
+
+Step D6: backend/rulebook.py's separate check()/RulebookResult/
+CriterionResult are also gone -- that logic is folded directly into
+validate_sequence(), which is the only validation function there now.
 """
 
 import os
@@ -24,7 +32,7 @@ import sys
 # Allow `python harness/diagnostic.py` to find the `harness` package.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from backend.rulebook_updated_v3 import composition_flags
+from backend.rulebook import composition_flags
 from harness.descriptor import _HYDROPHOBIC, _NEGATIVE, _POSITIVE, calculate_descriptors
 from harness.state import DiagnosticResult
 
@@ -121,12 +129,13 @@ def _check_hydrophobicity(sequence: str, descriptors, task: dict) -> dict | None
     if hydro_min is None or hydro_max is None:
         return None
     # Rulebook v3.0 Step E finding 1: compare against hydro_pct_precise
-    # (3dp), the same precision rulebook_updated_v3.check() uses -- not
-    # descriptors.hydro_pct (1dp, display only). A sequence at 50.01%
-    # displays as 50.0% but must still fail a <=50 bound, matching the
-    # legacy gate. Do not compare raw, unrounded floats either: check()
-    # itself rounds to 3dp before comparing, so matching its exact value
-    # (not just "more precise than 1dp") is what guarantees parity.
+    # (3dp), the same precision backend.rulebook.validate_sequence() uses
+    # (its 'descriptors' key) -- not descriptors.hydro_pct (1dp, display
+    # only). A sequence at 50.01% displays as 50.0% but must still fail a
+    # <=50 bound, matching the legacy gate. Do not compare raw, unrounded
+    # floats either: validate_sequence() itself rounds to 3dp before
+    # comparing, so matching its exact value (not just "more precise than
+    # 1dp") is what guarantees parity.
     hydro_pct = descriptors.hydro_pct_precise
     # Rulebook v3.0 Step D2b (design decision 1): inclusive at both ends,
     # same as length and charge -- sir's 9 Dec correction restores this
@@ -185,8 +194,8 @@ def check_sequence(sequence: str, task: dict) -> DiagnosticResult:
                 violations.append(check)
         # Rulebook v3.0 Step D2b (design decisions 1, 3, 6): odd cysteine
         # count and long proline runs are advisory, never violations --
-        # computed by the same rulebook_updated_v3.composition_flags() the
-        # legacy gate (backend/rulebook.py) calls, so flag text matches
+        # computed by the same backend.rulebook.composition_flags() the
+        # legacy gate (also in backend/rulebook.py) calls, so flag text matches
         # between the two gates exactly. Old Rule 7 (activity-specific
         # length/charge bounds, _check_activity_specific) is deleted
         # outright, not demoted to a flag -- same as the legacy gate.

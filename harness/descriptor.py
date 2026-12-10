@@ -58,10 +58,11 @@ def calculate_descriptors(sequence: str) -> PeptideDescriptors:
     )
     # Rulebook v3.0 Step E finding 1: compute the raw fraction once via
     # aa_tables.hydrophobic_pct() -- the exact function
-    # rulebook_updated_v3.check() uses -- then round it twice. hydro_pct
-    # (1dp) is for display only; hydro_pct_precise (3dp) is what the gate
-    # in harness/diagnostic.py must compare against, matching check()'s
-    # own `round(hydrophobic_pct(seq), 3)` descriptor value exactly.
+    # backend.rulebook.validate_sequence() uses -- then round it twice.
+    # hydro_pct (1dp) is for display only; hydro_pct_precise (3dp) is
+    # what the gate in harness/diagnostic.py must compare against,
+    # matching validate_sequence()'s own `round(hydrophobic_pct(seq), 3)`
+    # descriptor value exactly.
     _raw_hydro_pct = aa_tables.hydrophobic_pct(seq)
     hydro_pct = round(_raw_hydro_pct, 1)
     hydro_pct_precise = round(_raw_hydro_pct, 3)
@@ -132,7 +133,7 @@ def validate_against_task(descriptors: PeptideDescriptors, task: dict) -> dict:
     # display only) -- same reasoning as the fix in _check_hydrophobicity
     # (harness/diagnostic.py): comparing the display-rounded value would
     # let a sequence at e.g. 50.01% show as 50.0% and wrongly pass here
-    # while check()/the gate reject it.
+    # while validate_sequence()/the gate reject it.
     hydro_ok = task.get("hydro_min", descriptors.hydro_pct_precise) <= descriptors.hydro_pct_precise <= task.get(
         "hydro_max", descriptors.hydro_pct_precise
     )
