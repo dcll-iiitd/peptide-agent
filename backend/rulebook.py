@@ -1,8 +1,12 @@
 """
 Amino acid property validation rulebook.
+
 """
 
 from __future__ import annotations
+
+from . import aa_tables
+from .rulebook_updated_v3 import check
 
 VALID_AAS = set("ACDEFGHIKLMNPQRSTVWY")
 
@@ -12,25 +16,12 @@ CHARGE_MAP = {
     'T': 0, 'W': 0, 'Y': 0, 'V': 0,
 }
 
-KD_HYDRO = {
-    'A': 1.8, 'R': -4.5, 'N': -3.5, 'D': -3.5, 'C': 2.5, 'E': -3.5,
-    'Q': -3.5, 'G': -0.4, 'H': -3.2, 'I': 4.5, 'L': 3.8, 'K': -3.9,
-    'M': 1.9, 'F': 2.8, 'P': -1.6, 'S': -0.8, 'T': -0.7, 'W': -0.9,
-    'Y': -1.3, 'V': 4.2,
-}
-
-HYDROPHOBIC_AAS = set("AVILMFYW")
-
-# Activity-specific length and charge constraints
-ACTIVITY_CONSTRAINTS = {
-    'anti-bacterial':       {'min_len': 10, 'max_len': 50},
-    'anti-fungal':          {'min_len': 10, 'max_len': 50},
-    'anti-viral':           {'min_len': 10, 'max_len': 50},
-    'anti-cancer':          {'min_len': 10, 'max_len': 50},
-    'drug-delivery':        {'min_len': 10, 'max_len': 50, 'min_charge': 3, 'max_charge': 9},
-    'signal-peptide':       {'min_len': 15, 'max_len': 30},
-    'cell-cell-communication': {'min_len': 2, 'max_len': 9},
-}
+# Rulebook v3.0 Step D1, design decision 5: re-exported from aa_tables.py,
+# not redefined here -- single source of truth. Values are unchanged from
+# before (same Kyte-Doolittle scale); KD_HYDRO kept as a plain dict for
+# every existing .get(aa, 0) call site.
+KD_HYDRO = aa_tables.KD
+HYDROPHOBIC_AAS = aa_tables.HYDROPHOBIC
 
 CHARGE_CLASS_THRESHOLDS = [
     (-99, -3, 'strongly negative'),
@@ -63,6 +54,17 @@ def _length_class(length: int) -> str:
     return 'very long'
 
 
+def _v3_fails(result, name: str) -> bool:
+    """True if rulebook_updated_v3.check()'s task-window verdict for `name`
+    (one of "length", "charge", "hydrophobic_pct") is "fail". False for
+    "pass" or "unavailable" (the latter shouldn't occur here since callers
+    only invoke check() when the relevant task_spec key was actually given)."""
+    for c in result.criteria:
+        if c.name == name and c.window_source == 'task':
+            return c.verdict == 'fail'
+    return False
+
+
 def validate_sequence(seq: str, task: dict) -> dict:
     """
     Validate a peptide sequence against task constraints.
@@ -87,22 +89,41 @@ def validate_sequence(seq: str, task: dict) -> dict:
     avg_hydro = sum(hydro_vals) / max(n, 1)
     hydro_pct = round(sum(1 for aa in seq_clean if aa in HYDROPHOBIC_AAS) / max(n, 1) * 100, 1)
 
-    # Rule 2: length check
+    # Rulebook v3.0 Step D1b, design decisions 2 and 3: one call to
+    # rulebook_updated_v3.check() per sequence. Ranges are passed through
+    # exactly as given -- INCLUSIVE at both ends, no +1 shift (sir's 9 Dec
+    # correction: a task range is inclusive; the half-open convention
+    # belongs only to the classification bands inside that module, not to
+    # this gate). check() always computes Rule 10's advisory flags
+    # (odd cysteine, long proline runs) regardless of whether any range was
+    # given, so `flags` is populated even for single-value-fallback tasks.
+    task_spec: dict[str, tuple[float, float]] = {}
+    if 'length_min' in task and 'length_max' in task:
+        task_spec['length'] = (float(task['length_min']), float(task['length_max']))
+    if 'charge_min' in task and 'charge_max' in task:
+        task_spec['charge'] = (float(task['charge_min']), float(task['charge_max']))
+    if 'hydro_min' in task and 'hydro_max' in task:
+        task_spec['hydrophobic_pct'] = (float(task['hydro_min']), float(task['hydro_max']))
+    v3 = check(seq_clean, task_spec=task_spec)
+    flags: list[str] = list(v3.flags)
+
+    # Rule 2: length check.
     if 'length_min' in task and 'length_max' in task:
         len_lo = int(task['length_min'])
         len_hi = int(task['length_max'])
-        if not (len_lo <= n <= len_hi):
+        if _v3_fails(v3, 'length'):
             issues.append(f"Length {n} outside range {len_lo}–{len_hi}")
     elif task.get('length') is not None:
+        # legacy single-value fallback, not in rule document, pending sir's decision
         target_len = task['length']
         if abs(n - target_len) > 2:
             issues.append(f"Length {n} is outside tolerance (target {target_len} ± 2)")
 
-    # Rule 3: net charge check
+    # Rule 3: net charge check.
     if 'charge_min' in task and 'charge_max' in task:
         c_lo = float(task['charge_min'])
         c_hi = float(task['charge_max'])
-        if not (c_lo <= net_charge <= c_hi):
+        if _v3_fails(v3, 'charge'):
             if net_charge < c_lo:
                 issues.append(
                     f"Net charge {net_charge:+.0f} too low "
@@ -114,6 +135,7 @@ def validate_sequence(seq: str, task: dict) -> dict:
                     f"(target {c_lo:+.0f} to {c_hi:+.0f}): add D/E or replace K/R."
                 )
     else:
+        # legacy single-value fallback, not in rule document, pending sir's decision
         target_charge = task.get('charge') if 'charge' in task else task.get('ref_net_charge')
         if target_charge is not None:
             target_charge = float(target_charge)
@@ -132,11 +154,11 @@ def validate_sequence(seq: str, task: dict) -> dict:
                         f"replace {abs(diff)} neutral AA with K or R."
                     )
 
-    # Rule 4: hydrophobicity check
+    # Rule 4: hydrophobicity check.
     if 'hydro_min' in task and 'hydro_max' in task:
         h_lo = float(task['hydro_min'])
         h_hi = float(task['hydro_max'])
-        if not (h_lo <= hydro_pct <= h_hi):
+        if _v3_fails(v3, 'hydrophobic_pct'):
             direction = ('add L/I/V/F/W/M/A' if hydro_pct < h_lo
                          else 'replace L/I/V/F/W with S/T/N/Q/G')
             issues.append(
@@ -144,6 +166,9 @@ def validate_sequence(seq: str, task: dict) -> dict:
                 f"{h_lo:.0f}%–{h_hi:.0f}%: {direction}."
             )
     elif task.get('ref_hydrophobic_pct') is not None:
+        # legacy single-value fallback, not in rule document, pending sir's decision --
+        # hydro_pct above already uses aa_tables.HYDROPHOBIC via the
+        # HYDROPHOBIC_AAS re-export, so only the hydrophobic set changed here
         target_hydro_pct = float(task['ref_hydrophobic_pct'])
         if abs(hydro_pct - target_hydro_pct) > 15:
             issues.append(
@@ -152,6 +177,10 @@ def validate_sequence(seq: str, task: dict) -> dict:
                 f"{'add L/I/V/F/W/M/A' if hydro_pct < target_hydro_pct else 'replace L/I/V/F/W with S/T/N/Q/G'}."
             )
     else:
+        # legacy single-value fallback, not in rule document, pending sir's decision --
+        # avg_hydro's underlying KD_HYDRO values are unchanged (re-exported
+        # from aa_tables.KD, same Kyte-Doolittle scale), so behaviour here
+        # does not change. This is the GRAVY-based fallback (4c).
         target_hydro = task.get('hydrophobicity')
         if target_hydro is not None:
             if abs(avg_hydro - target_hydro) > 0.5:
@@ -160,42 +189,21 @@ def validate_sequence(seq: str, task: dict) -> dict:
                     f"(target {target_hydro:.3f} ± 0.5)"
                 )
 
-    # Rule 5: no more than 3 consecutive prolines
-    import re
-    if re.search(r'P{4,}', seq_clean):
-        issues.append("More than 3 consecutive prolines (structural implausibility)")
-
-    # Rule 6: odd cysteine count
-    cys_count = seq_clean.count('C')
-    if cys_count % 2 != 0 and cys_count > 0:
-        issues.append(f"Odd cysteine count ({cys_count}) — potential disulphide pairing issue")
-
-    # Rule 7: activity-specific length/charge constraints
-    activities = task.get('activities', [])
-    for act in activities:
-        constraints = ACTIVITY_CONSTRAINTS.get(act)
-        if not constraints:
-            continue
-        min_l = constraints.get('min_len', 0)
-        max_l = constraints.get('max_len', 9999)
-        if not (min_l <= n <= max_l):
-            issues.append(
-                f"Activity '{act}' requires length {min_l}–{max_l} aa (got {n})"
-            )
-        if 'min_charge' in constraints and net_charge < constraints['min_charge']:
-            issues.append(
-                f"Activity '{act}' requires charge ≥ {constraints['min_charge']} "
-                f"(got {net_charge:+.0f})"
-            )
-        if 'max_charge' in constraints and net_charge > constraints['max_charge']:
-            issues.append(
-                f"Activity '{act}' requires charge ≤ {constraints['max_charge']} "
-                f"(got {net_charge:+.0f})"
-            )
+    # Rule 10 (advisory, Rulebook v3.0 Step D1b design decision 3): odd
+    # cysteine count and proline runs longer than 3 are flags, never
+    # issues -- computed above by rulebook_updated_v3.check()
+    # (composition_flags), so nothing here affects `valid` or
+    # rulebook_score. Old Rule 7 (activity-specific length/charge bounds)
+    # is deleted outright, not demoted to a flag -- design decision 4/the
+    # explicit Step D1b instruction -- since class-appropriate windows are
+    # superseded by the empirical class_windows path in check()'s
+    # distributional_conformity verdict (not yet wired in; stays
+    # "unavailable").
 
     return {
         'valid': len(issues) == 0,
         'issues': issues,
+        'flags': flags,
         'net_charge': net_charge,
         'hydrophobicity': round(avg_hydro, 3),
         'hydro_percent': round(hydro_pct, 1),

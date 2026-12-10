@@ -6,19 +6,37 @@ untouched) with violations carrying exact positions and fix hints, so
 edit_node can target specific residues instead of "charge too high".
 
 See .claude/plan/week2.md Task 1 for the spec.
+
+Rulebook v3.0 Step D2b (9 Dec 2026, .claude/rulebook_v3.md version 3,
+design decision 6 -- supersedes Step D2/7 Dec): task ranges are INCLUSIVE
+at both ends again (sir's 9 Dec correction), so _check_hydrophobicity's
+half-open `<` comparison and `>=` branch split from Step D2 are reverted
+back to `<=`/`>`. Poly-proline and cysteine parity are no longer
+violations -- they are advisory flags (Rule 10), computed by the same
+rulebook_updated_v3.composition_flags() the legacy gate uses, so the two
+gates report identical flag text. _check_activity_specific is deleted
+outright (old Rule 7), along with its ACTIVITY_CONSTRAINTS import.
 """
 
 import os
-import re
 import sys
 
 # Allow `python harness/diagnostic.py` to find the `harness` package.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from backend.rulebook_updated_v3 import composition_flags
 from harness.descriptor import _HYDROPHOBIC, _NEGATIVE, _POSITIVE, calculate_descriptors
 from harness.state import DiagnosticResult
 
 VALID_AA = set("ACDEFGHIKLMNPQRSTVWY")
+
+# Rulebook v3.0 Step D2 (design decision 6): hint text that lists
+# hydrophobic letters must come from aa_tables.HYDROPHOBIC (via
+# harness.descriptor._HYDROPHOBIC), not be hand-written. Previously this
+# module wrote "L/I/V/A" (too-high direction) and "L/I/V/F/W/M" (too-low
+# direction) -- two different, both incomplete, subsets of the old
+# AILMFWVC set. Both directions now list the same full set.
+_HYDRO_LETTERS = "/".join(sorted(_HYDROPHOBIC))
 
 
 def _positions(sequence: str, aa_set: set) -> list:
@@ -102,7 +120,17 @@ def _check_hydrophobicity(sequence: str, descriptors, task: dict) -> dict | None
     hydro_max = task.get("hydro_max")
     if hydro_min is None or hydro_max is None:
         return None
-    hydro_pct = descriptors.hydro_pct
+    # Rulebook v3.0 Step E finding 1: compare against hydro_pct_precise
+    # (3dp), the same precision rulebook_updated_v3.check() uses -- not
+    # descriptors.hydro_pct (1dp, display only). A sequence at 50.01%
+    # displays as 50.0% but must still fail a <=50 bound, matching the
+    # legacy gate. Do not compare raw, unrounded floats either: check()
+    # itself rounds to 3dp before comparing, so matching its exact value
+    # (not just "more precise than 1dp") is what guarantees parity.
+    hydro_pct = descriptors.hydro_pct_precise
+    # Rulebook v3.0 Step D2b (design decision 1): inclusive at both ends,
+    # same as length and charge -- sir's 9 Dec correction restores this
+    # after Step D2's half-open version. Exactly hydro_max passes again.
     if hydro_min <= hydro_pct <= hydro_max:
         return None
 
@@ -111,13 +139,13 @@ def _check_hydrophobicity(sequence: str, descriptors, task: dict) -> dict | None
         excess = round(hydro_pct - nearest_bound, 1)
         positions = _positions(sequence, _HYDROPHOBIC)
         n = max(1, round(abs(excess) / 100.0 * max(descriptors.length, 1)))
-        fix = f"replace {n} L/I/V/A with S/T/N/Q"
+        fix = f"replace {n} {_HYDRO_LETTERS} with S/T/N/Q"
     else:
         nearest_bound = hydro_min
         excess = round(hydro_pct - nearest_bound, 1)
         positions = [i + 1 for i, c in enumerate(sequence) if c not in _HYDROPHOBIC]
         n = max(1, round(abs(excess) / 100.0 * max(descriptors.length, 1)))
-        fix = f"replace {n} S/T/N/Q with L/I/V/F/W/M"
+        fix = f"replace {n} S/T/N/Q with {_HYDRO_LETTERS}"
 
     return {
         "rule": "hydrophobicity",
@@ -129,90 +157,6 @@ def _check_hydrophobicity(sequence: str, descriptors, task: dict) -> dict | None
     }
 
 
-def _check_poly_proline(sequence: str) -> dict | None:
-    runs = list(re.finditer(r"P{4,}", sequence))
-    if not runs:
-        return None
-    positions = [m.start() + 1 for m in runs]
-    longest = max(len(m.group()) for m in runs)
-    return {
-        "rule": "poly_proline",
-        "current": longest,
-        "target": "< 4 consecutive P",
-        "excess": longest - 3,
-        "fix": "replace middle P in each run with G or A",
-        "positions": positions,
-    }
-
-
-def _check_cysteine_parity(sequence: str) -> dict | None:
-    positions = _positions(sequence, {"C"})
-    if len(positions) % 2 == 0:
-        return None
-    return {
-        "rule": "cysteine_parity",
-        "current": len(positions),
-        "target": "even number",
-        "excess": 1,
-        "fix": "add one C or remove one C",
-        "positions": positions,
-    }
-
-
-def _check_activity_specific(descriptors, task: dict) -> list:
-    from backend.rulebook import ACTIVITY_CONSTRAINTS
-
-    violations = []
-    for activity in task.get("activities", []):
-        constraints = ACTIVITY_CONSTRAINTS.get(activity)
-        if not constraints:
-            continue
-
-        min_len = constraints.get("min_len")
-        max_len = constraints.get("max_len")
-        if min_len is not None and max_len is not None and not (
-            min_len <= descriptors.length <= max_len
-        ):
-            target_mid = (min_len + max_len) // 2
-            violations.append(
-                {
-                    "rule": f"activity_specific:{activity}:length",
-                    "current": descriptors.length,
-                    "target": f"{min_len}-{max_len}",
-                    "excess": descriptors.length - target_mid,
-                    "fix": (
-                        f"add {min_len - descriptors.length} residues"
-                        if descriptors.length < min_len
-                        else f"remove {descriptors.length - max_len} residues from end"
-                    ),
-                    "positions": [],
-                }
-            )
-
-        min_charge = constraints.get("min_charge")
-        max_charge = constraints.get("max_charge")
-        if min_charge is not None and max_charge is not None and not (
-            min_charge <= descriptors.net_charge <= max_charge
-        ):
-            nearest_bound = max_charge if descriptors.net_charge > max_charge else min_charge
-            violations.append(
-                {
-                    "rule": f"activity_specific:{activity}:charge",
-                    "current": descriptors.net_charge,
-                    "target": f"{min_charge:+d} to {max_charge:+d}",
-                    "excess": descriptors.net_charge - nearest_bound,
-                    "fix": (
-                        f"replace {descriptors.net_charge - max_charge} K/R with Q/N"
-                        if descriptors.net_charge > max_charge
-                        else f"add {min_charge - descriptors.net_charge} K/R"
-                    ),
-                    "positions": [],
-                }
-            )
-
-    return violations
-
-
 def check_sequence(sequence: str, task: dict) -> DiagnosticResult:
     """Run all diagnostic rules against a sequence and return a DiagnosticResult
     with actionable violations (position + fix hint), not just pass/fail.
@@ -221,6 +165,7 @@ def check_sequence(sequence: str, task: dict) -> DiagnosticResult:
     descriptors = calculate_descriptors(seq)
 
     violations = []
+    flags: list[str] = []
 
     invalid_aa_violation = _check_valid_aa(seq)
     if invalid_aa_violation:
@@ -235,12 +180,17 @@ def check_sequence(sequence: str, task: dict) -> DiagnosticResult:
             _check_length(descriptors, task),
             _check_net_charge(seq, descriptors, task),
             _check_hydrophobicity(seq, descriptors, task),
-            _check_poly_proline(seq),
-            _check_cysteine_parity(seq),
         ):
             if check:
                 violations.append(check)
-        violations.extend(_check_activity_specific(descriptors, task))
+        # Rulebook v3.0 Step D2b (design decisions 1, 3, 6): odd cysteine
+        # count and long proline runs are advisory, never violations --
+        # computed by the same rulebook_updated_v3.composition_flags() the
+        # legacy gate (backend/rulebook.py) calls, so flag text matches
+        # between the two gates exactly. Old Rule 7 (activity-specific
+        # length/charge bounds, _check_activity_specific) is deleted
+        # outright, not demoted to a flag -- same as the legacy gate.
+        flags = composition_flags(seq)
 
     n_violations = len(violations)
     return DiagnosticResult(
@@ -248,6 +198,7 @@ def check_sequence(sequence: str, task: dict) -> DiagnosticResult:
         violations=violations,
         fitness=max(0.0, round(1.0 - 0.2 * n_violations, 2)),
         n_violations=n_violations,
+        flags=flags,
     )
 
 

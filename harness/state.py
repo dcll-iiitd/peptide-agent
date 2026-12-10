@@ -21,6 +21,14 @@ class PeptideDescriptors:
     mol_weight: float
     charge_class: str
     length_class: str
+    # Rulebook v3.0 Step E finding 1: hydro_pct above is rounded to 1dp for
+    # display (unchanged). The gate in harness/diagnostic.py must compare
+    # against the same 3dp-precision value backend/rulebook_updated_v3.py's
+    # check() uses, or a sequence at e.g. 50.01% displays as 50.0% and
+    # wrongly passes a <=50 bound here while correctly failing there.
+    # Defaulted so the existing PeptideDescriptors(**dict) call site in
+    # harness/graph.py doesn't need to change.
+    hydro_pct_precise: float = field(default=0.0)
 
 
 @dataclass
@@ -29,6 +37,11 @@ class DiagnosticResult:
     violations: list
     fitness: float
     n_violations: int
+    # Rulebook v3.0 Step D2b: advisory flags (odd cysteine, long proline
+    # runs) -- never counted in n_violations/fitness/passed. Defaulted so
+    # the existing keyword-only call sites in harness/graph.py and
+    # tests/test_novelty.py don't need to change.
+    flags: list = field(default_factory=list)
 
 
 @dataclass
