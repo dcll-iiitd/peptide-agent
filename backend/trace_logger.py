@@ -13,6 +13,7 @@ from pathlib import Path
 _LOG_DIR  = Path(__file__).parent.parent / "logs"
 _LOG_FILE = _LOG_DIR / "generation_trace.log"
 _SEP      = "=" * 60
+_RULEBOOK_VERSION = "rulebook v3.0 (files dated 9 Dec 2026)"
 
 # Amino acid residue weights (average Da) — display only, not used in scoring
 _AA_WEIGHTS: dict[str, float] = {
@@ -243,7 +244,7 @@ class TraceLogger:
 
         lines: list[str] = [
             _SEP,
-            f"[{ts}]  ITERATION {attempt_num}",
+            f"[{ts}]  ITERATION {attempt_num}  [{_RULEBOOK_VERSION}]",
             _SEP,
             "",
             "INPUT SPECIFICATION",
@@ -384,7 +385,7 @@ class TraceLogger:
 
         lines = [
             _SEP,
-            f"[{ts}]  FINAL SUMMARY",
+            f"[{ts}]  FINAL SUMMARY  [{_RULEBOOK_VERSION}]",
             _SEP,
             "",
             f"Best Sequence:    {best_sequence or '(none generated)'}",

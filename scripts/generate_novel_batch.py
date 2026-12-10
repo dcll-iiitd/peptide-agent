@@ -147,6 +147,7 @@ BLAST_REPORT_MIN_COV = 0.80
 OUT_DIR = ROOT / "results"
 XLSX_PATH = OUT_DIR / "novel_batch.xlsx"
 CSV_PATH = OUT_DIR / "novelty_report.csv"
+RULEBOOK_VERSION = "rulebook v3.0 (files dated 9 Dec 2026)"
 
 OLD_XLSX_PATH = ROOT / "scripts" / "novel_batch.xlsx"  # Phase 3's prior run, for comparison only
 
@@ -530,11 +531,15 @@ def main() -> None:
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
 
+    for r in final_rows:
+        r["Rulebook version"] = RULEBOOK_VERSION
+
     columns = [
         "Sequence", "Length", "Charge", "Hydro %", "GRAVY", "PeptideBLEU",
         *[f"PB_{k}" for k in PB_COMPONENT_KEYS],
         "Longest shared run", "Shared with", "Rel run fraction",
         "Max identity to batch", "Rulebook status", "Iterations",
+        "Rulebook version",
     ]
     if blast_ran:
         columns += ["BLAST identity %", "BLAST coverage", "BLAST subject"]
@@ -543,8 +548,10 @@ def main() -> None:
     report_columns = [
         "Sequence", "Length", "Charge", "Hydro %", "GRAVY", "PeptideBLEU",
         "Longest shared run", "Shared with", "Rel run fraction", "Rulebook status", "Iterations",
-        "Requested range", "Time (s)", "Reason",
+        "Requested range", "Time (s)", "Reason", "Rulebook version",
     ]
+    for row in rejected_rows:
+        row["Rulebook version"] = RULEBOOK_VERSION
     with open(CSV_PATH, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=report_columns)
         writer.writeheader()

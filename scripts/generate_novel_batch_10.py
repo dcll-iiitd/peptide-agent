@@ -106,6 +106,10 @@ XLSX_PATH = OUT_DIR / "novel_batch_10.xlsx"
 CSV_PATH = OUT_DIR / "novelty_report_10.csv"
 TIMING_CSV_PATH = OUT_DIR / "novel_batch_10_timing.csv"
 
+# Rulebook v3.0 Step H (.claude/rulebook_v3.md): stamped on every output
+# row so a result can be traced to the gate version that produced it.
+RULEBOOK_VERSION = "rulebook v3.0 (files dated 9 Dec 2026)"
+
 
 # ---------------------------------------------------------------------------
 # Per-attempt seed, injected by wrapping the client INSTANCE's bound method
@@ -180,13 +184,15 @@ def save_progress(accepted_rows: list[dict], blast_ran: bool) -> None:
     FAR -- called after every single acceptance so a mid-run crash never
     loses already-accepted candidates."""
     OUT_DIR.mkdir(parents=True, exist_ok=True)
+    for r in accepted_rows:
+        r["Rulebook version"] = RULEBOOK_VERSION
     columns = [
         "Sequence", "Length", "Charge", "Hydro %", "GRAVY", "PeptideBLEU",
         *[f"PB_{k}" for k in PB_COMPONENT_KEYS],
         "Longest shared run (vs reference)", "Shared with",
         "Longest shared run (vs batch)", "Shared with (batch)", "Max identity to batch",
         "Rel run fraction", "Rulebook status", "Iterations",
-        "Requested range", "Time (s)",
+        "Requested range", "Time (s)", "Rulebook version",
     ]
     if blast_ran:
         columns += ["BLAST identity %", "BLAST coverage", "BLAST subject"]
@@ -340,8 +346,10 @@ def main() -> None:
             "Longest shared run (vs reference)", "Shared with",
             "Longest shared run (vs batch)", "Shared with (batch)",
             "Rel run fraction", "Rulebook status", "Iterations",
-            "Requested range", "Time (s)", "Reason",
+            "Requested range", "Time (s)", "Reason", "Rulebook version",
         ]
+        for row in rejected_rows:
+            row["Rulebook version"] = RULEBOOK_VERSION
         writer = csv.DictWriter(f, fieldnames=report_columns)
         writer.writeheader()
         for row in rejected_rows:
