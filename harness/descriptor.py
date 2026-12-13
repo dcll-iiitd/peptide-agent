@@ -2,7 +2,6 @@
 Component 1: unified peptide descriptor calculator.
 
 Pure function over a raw sequence string — no backend imports, no I/O.
-See .claude/plan/week1.md Task 4 for the spec.
 """
 
 import os
@@ -15,6 +14,7 @@ from dataclasses import asdict
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from backend import aa_tables
+from backend.rulebook import charge_classes, length_classes
 from harness.state import PeptideDescriptors
 
 # Average molecular weight (Da) of each free amino acid.
@@ -34,14 +34,7 @@ _KD_SCALE = {
     "S": -0.8, "T": -0.7, "W": -0.9, "Y": -1.3, "V": 4.2,
 }
 
-#  Rulebook v3.0 Step D2 (design decision 6): hydrophobic set and the
-# charge-sign sets now come from backend/aa_tables.py instead of a local
-# copy. _HYDROPHOBIC used to be AILMFWVC (included C, excluded nothing of
-# AFILMVW); it is now aa_tables.HYDROPHOBIC (AFILMVW) -- the same change
-# made to backend/rulebook.py in Step D1. _POSITIVE/_NEGATIVE are derived
-# from aa_tables.CHARGE rather than hand-written, but are still exactly
-# {K, R} and {D, E} -- histidine carries 0 in aa_tables.CHARGE, so it is
-# correctly excluded from _POSITIVE, same as before.
+
 _HYDROPHOBIC = aa_tables.HYDROPHOBIC
 _AROMATIC = set("FWY")
 _POSITIVE = frozenset(aa for aa, q in aa_tables.CHARGE.items() if q > 0)
@@ -56,13 +49,6 @@ def calculate_descriptors(sequence: str) -> PeptideDescriptors:
     net_charge = sum(1 for aa in seq if aa in _POSITIVE) - sum(
         1 for aa in seq if aa in _NEGATIVE
     )
-    # Rulebook v3.0 Step E finding 1: compute the raw fraction once via
-    # aa_tables.hydrophobic_pct() -- the exact function
-    # backend.rulebook.validate_sequence() uses -- then round it twice.
-    # hydro_pct (1dp) is for display only; hydro_pct_precise (3dp) is
-    # what the gate in harness/diagnostic.py must compare against,
-    # matching validate_sequence()'s own `round(hydrophobic_pct(seq), 3)`
-    # descriptor value exactly.
     _raw_hydro_pct = aa_tables.hydrophobic_pct(seq)
     hydro_pct = round(_raw_hydro_pct, 1)
     hydro_pct_precise = round(_raw_hydro_pct, 3)
@@ -83,32 +69,10 @@ def calculate_descriptors(sequence: str) -> PeptideDescriptors:
         gravy=gravy,
         aromaticity=aromaticity,
         mol_weight=mol_weight,
-        charge_class=_charge_class(net_charge),
-        length_class=_length_class(length),
+        charge_class=",".join(charge_classes(net_charge)) or "-",
+        length_class=",".join(length_classes(length)) or "-",
         hydro_pct_precise=hydro_pct_precise,
     )
-
-
-def _charge_class(net_charge: int) -> str:
-    if net_charge >= 5:
-        return "strongly_positive"
-    if net_charge >= 1:
-        return "positive"
-    if net_charge == 0:
-        return "neutral"
-    if net_charge > -5:
-        return "negative"
-    return "strongly_negative"
-
-
-def _length_class(length: int) -> str:
-    if length < 10:
-        return "very_short"
-    if length <= 19:
-        return "short"
-    if length <= 35:
-        return "medium"
-    return "long"
 
 
 def descriptors_to_dict(descriptors: PeptideDescriptors) -> dict:
@@ -129,11 +93,6 @@ def validate_against_task(descriptors: PeptideDescriptors, task: dict) -> dict:
     charge_ok = task.get("charge_min", descriptors.net_charge) <= descriptors.net_charge <= task.get(
         "charge_max", descriptors.net_charge
     )
-    # Rulebook v3.0 Step D4: hydro_pct_precise (3dp), not hydro_pct (1dp
-    # display only) -- same reasoning as the fix in _check_hydrophobicity
-    # (harness/diagnostic.py): comparing the display-rounded value would
-    # let a sequence at e.g. 50.01% show as 50.0% and wrongly pass here
-    # while validate_sequence()/the gate reject it.
     hydro_ok = task.get("hydro_min", descriptors.hydro_pct_precise) <= descriptors.hydro_pct_precise <= task.get(
         "hydro_max", descriptors.hydro_pct_precise
     )

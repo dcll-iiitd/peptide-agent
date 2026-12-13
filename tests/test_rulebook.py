@@ -365,3 +365,56 @@ class TestSingleSourceOfTruth:
                     if re.search(rf'["\']{literal}["\']', code):
                         offenders.append(f"{rel}:{lineno}: contains {literal!r}")
         assert not offenders, "\n" + "\n".join(offenders)
+
+
+# ── one definition for charge/length/hydrophobic classes (T7) ──────────────
+
+class TestClassLabelSingleSource:
+    """T7 (11 Dec 2026, Deeksha): sir's bands (charge_classes/
+    length_classes/hydrophobic_classes in backend/rulebook.py) are the
+    only charge/length classifier in the repo. backend/rulebook.py's own
+    former CHARGE_CLASS_THRESHOLDS/LENGTH_CLASS_THRESHOLDS/_charge_class/
+    _length_class and harness/descriptor.py's own former _charge_class/
+    _length_class (different thresholds, different label strings --
+    net charge +3 was "positive" there, "strongly positive" here) were
+    deleted; both now call backend.rulebook's functions directly."""
+
+    SOURCE_OF_TRUTH = {"backend/rulebook.py"}
+    _CLASSIFIER_DEF_RE = re.compile(
+        r"^\s*def\s+_?(charge_class|length_class|hydro_class|hydrophobic_class)\b"
+    )
+    _THRESHOLD_ASSIGN_RE = re.compile(r"\b[A-Za-z_]*(CLASS_THRESHOLDS|_BANDS)\b\s*[:=]")
+
+    def test_charge_plus_3_matches_between_backend_and_harness(self):
+        from harness.descriptor import calculate_descriptors
+
+        seq = "LLLKKK"  # net charge +3 (3 K's, rest neutral)
+        task = {
+            "length_min": 2, "length_max": 50,
+            "charge_min": -99, "charge_max": 99,
+            "hydro_min": 0, "hydro_max": 100,
+        }
+        v = validate_sequence(seq, task)
+        d = calculate_descriptors(seq)
+
+        assert v["net_charge"] == 3
+        assert v["charge_class"] == "weak_cationic,core_amp,strongly_cationic"
+        assert v["charge_class"] == d.charge_class
+        assert v["length_class"] == d.length_class
+
+    def test_dash_when_no_band_matches(self):
+        # length 0 matches none of LENGTH_BANDS (smallest lower bound is 2).
+        v = validate_sequence("", {"length_min": 0, "length_max": 100})
+        assert v["length_class"] == "-"
+
+    def test_no_other_module_defines_class_thresholds(self):
+        offenders = []
+        for py_file in list((REPO_ROOT / "backend").rglob("*.py")) + list((REPO_ROOT / "harness").rglob("*.py")):
+            rel = py_file.relative_to(REPO_ROOT).as_posix()
+            if rel in self.SOURCE_OF_TRUTH:
+                continue
+            for lineno, line in enumerate(py_file.read_text(encoding="utf-8").splitlines(), 1):
+                code = line.split("#", 1)[0]
+                if self._CLASSIFIER_DEF_RE.match(code) or self._THRESHOLD_ASSIGN_RE.search(code):
+                    offenders.append(f"{rel}:{lineno}: {code.strip()!r}")
+        assert not offenders, "\n" + "\n".join(offenders)

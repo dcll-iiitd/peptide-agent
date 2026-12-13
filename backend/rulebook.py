@@ -158,39 +158,6 @@ CHARGE_MAP = CHARGE
 KD_HYDRO = KD
 HYDROPHOBIC_AAS = HYDROPHOBIC
 
-CHARGE_CLASS_THRESHOLDS = [
-    (-99, -3, 'strongly negative'),
-    (-3, -1, 'weakly negative'),
-    (-1, 1, 'neutral'),
-    (1, 3, 'weakly positive'),
-    (3, 99, 'strongly positive'),
-]
-
-LENGTH_CLASS_THRESHOLDS = [
-    (0, 10, 'very short'),
-    (10, 20, 'short'),
-    (20, 40, 'medium'),
-    (40, 80, 'long'),
-    (80, 9999, 'very long'),
-]
-
-
-# ADDED (legacy API)
-def _charge_class(q: float) -> str:
-    for lo, hi, label in CHARGE_CLASS_THRESHOLDS:
-        if lo <= q < hi:
-            return label
-    return 'strongly positive'
-
-
-# ADDED (legacy API)
-def _length_class(length: int) -> str:
-    for lo, hi, label in LENGTH_CLASS_THRESHOLDS:
-        if lo <= length < hi:
-            return label
-    return 'very long'
-
-
 # The three gated criteria, in the order they are reported.
 _GATED = ("length", "charge", "hydrophobic_pct")
 
@@ -413,8 +380,8 @@ def validate_sequence(
         'hydrophobicity': round(avg_hydro, 3),
         'hydro_percent': round(hydro_pct, 1),
         'length': n,
-        'charge_class': _charge_class(q_net),
-        'length_class': _length_class(n),
+        'charge_class': ",".join(charge_classes(q_net)) or "-",
+        'length_class': ",".join(length_classes(n)) or "-",
         # Rulebook v3.0 fields (sir's verdicts and descriptors)
         'spec_compliance': spec_compliance,
         'distributional_conformity': distributional_conformity,
