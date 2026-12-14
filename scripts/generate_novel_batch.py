@@ -16,7 +16,8 @@ agent's internal validation can't silently pass a bad candidate through:
   - length 10-50
   - net charge +2..+5 (simple integer sum: K,R=+1, D,E=-1, H=0)
   - hydrophobic fraction 30-50% using A,I,L,M,F,W,V (novelty_corpus.md's set)
-  - GRAVY (Kyte-Doolittle average) between -0.5 and +0.5
+    (GRAVY, Kyte-Doolittle average, is computed and reported but never gates
+    rejection -- v3.0 design decision: it overlaps with hydrophobic fraction)
   - not an exact copy of the reference or a verbatim RAG example
   - not internally repetitive (tandem-repeat motif)
   - is_novel against the reference set (effective reference + preset pool
@@ -114,7 +115,6 @@ ACTIVITY = "anti-bacterial"  # AMP preset -- matches the PhD's reviewed batch
 LENGTH_RANGES = [(10, 15), (16, 25), (26, 35), (36, 50)]
 CHARGE_MIN, CHARGE_MAX = 2, 5
 HYDRO_MIN, HYDRO_MAX = 30.0, 50.0
-GRAVY_MIN, GRAVY_MAX = -0.5, 0.5
 MAX_IDENTITY = 0.60
 TARGET_ACCEPTED = 5
 MAX_ATTEMPTS = 30  # run the full count -- do not stop early once 5 are accepted
@@ -235,10 +235,6 @@ def classify_rejection(
         return False, "hydrophobic_fraction", (
             f"hydrophobic fraction {hydro:.1f}% outside {HYDRO_MIN:.0f}-{HYDRO_MAX:.0f}%"
         )
-
-    gravy = compute_gravy(seq)
-    if not (GRAVY_MIN <= gravy <= GRAVY_MAX):
-        return False, "gravy", f"GRAVY {gravy:.3f} outside {GRAVY_MIN:+.1f}..{GRAVY_MAX:+.1f}"
 
     if reference and seq == reference.strip().upper():
         return False, "exact_copy_reference", f"exact copy of reference {reference!r}"
