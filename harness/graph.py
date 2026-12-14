@@ -69,6 +69,44 @@ def _preset(state: AgentState) -> str | None:
 
 
 def rag_node(state: AgentState) -> dict:
+    # T11b (.claude/next_tasks.md, 13 Dec 2026): close the gap T11 left open
+    # -- T11 made is_copy_like() fail closed candidate-by-candidate once
+    # generation is already under way, but with NOVELTY_MODE on and the
+    # index genuinely missing, this graph would still run the whole loop
+    # (burning real LLM calls) only to exclude every candidate one at a
+    # time, with no visible reason anywhere. Stop here, before any RAG/LLM
+    # call, with a reason naming the missing file(s).
+    #
+    # Raises rather than returning an error state-delta (harness/guardrails.
+    # py's input_guardrail pattern) because harness/sse_bridge.py's
+    # generate_harness_stream already awaits run_graph()'s executor Future
+    # and converts any raised exception into a clean {"type": "error", ...}
+    # SSE event (see its own comment: "Awaiting the future surfaces it") --
+    # reusing that existing, already-correct machinery needs no changes to
+    # sse_bridge.py at all. state is mutated in place before raising so a
+    # caller holding this exact state dict (a direct unit test, or
+    # run_pepforge()'s app.invoke(), unlike .stream(), surfaces the last
+    # checkpointed values on raise) can still observe "error"/"status" --
+    # this does not change the AgentState contract for any other node, all
+    # of which continue to communicate via returned deltas only.
+    from backend.novelty import (
+        _unchecked_override_on, _warn_missing_index_once, db_index_problems, novelty_mode_on,
+    )
+
+    if novelty_mode_on():
+        problems = db_index_problems()
+        if problems and _unchecked_override_on():
+            # NOVELTY_ALLOW_UNCHECKED=1: warn loudly, then fall through and
+            # let the run proceed -- same "unchecked, never accepted"
+            # contract T11's is_copy_like already gives this override; it
+            # must not hard-stop here.
+            _warn_missing_index_once(problems)
+        elif problems:
+            reason = f"novelty index unavailable: {'; '.join(problems)}"
+            state["error"] = reason
+            state["status"] = "failed"
+            raise RuntimeError(reason)
+
     task = _build_task(state)
     rag_result = rag_retrieval_tool.invoke({"task": task, "top_k": 5})
     rag_examples = rag_result.get("examples", [])

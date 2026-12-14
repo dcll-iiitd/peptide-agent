@@ -97,12 +97,15 @@ from backend.novelty import (
     HYDRO_AA,
     VALID_AA,
     build_reference_set,
+    db_index_problems,
     is_novel,
     is_repetitive,
     max_pairwise_identity,
+    novelty_mode_on,
     shared_run_against,
     shares_db_kmer,
 )
+from backend.novelty import NOVELTY_ALLOW_UNCHECKED_ENV, _unchecked_override_on, _warn_missing_index_once
 from backend.rag.peptide_retriever import search_similar_peptides
 from backend.rulebook import KD_HYDRO, validate_sequence
 from scripts.blast_check import blast_available, run_blastp_short
@@ -183,8 +186,13 @@ def db_status_str(seq: str) -> str:
     """Per-source 9-mer hit/no-hit, derived from shares_db_kmer's single
     (first-match-source, other_hit-bool) result -- enough to reconstruct
     both sources' status without a second accession lookup for the source
-    that didn't win the first-match race."""
-    hit, source, accession, kmer, other_hit = shares_db_kmer(seq)
+    that didn't win the first-match race.
+
+    T11: reports the index status plainly rather than silently reading as
+    "no hit" when the index couldn't actually be checked."""
+    hit, source, accession, kmer, other_hit, status = shares_db_kmer(seq)
+    if status != "ok":
+        return f"NOT CHECKED ({status})"
     if not hit:
         return "dataset: no hit | ampsphere: no hit"
     if source == "dataset":
@@ -243,13 +251,28 @@ def classify_rejection(
     if is_repetitive(seq):
         return False, "repetitive", "internally repetitive (tandem-repeat motif)"
 
+    # T11 (.claude/next_tasks.md, 13 Dec 2026): the two checks below are
+    # the NOVELTY_MODE-gated ones (shared-run-vs-reference, 9-mer-vs-db).
+    # If the flag is genuinely off, they must be reported as "not checked"
+    # rather than silently falling through to "accepted" -- in practice
+    # this script forces NOVELTY_MODE=1 at import (see top of file), so
+    # this branch only fires for a caller that imports classify_rejection
+    # directly after resetting the env var.
+    if not novelty_mode_on():
+        return False, "novelty_not_checked", "NOVELTY_MODE is off; novelty was not evaluated"
+
     if not is_novel(seq, refs):
         run, ref = shared_run_against(seq, refs)
         return False, "shared_run_with_reference", (
             f"shares run {run!r} (len {len(run)}) with reference {ref!r}"
         )
 
-    hit, source, accession, kmer, other_hit = shares_db_kmer(seq)
+    hit, source, accession, kmer, other_hit, db_status = shares_db_kmer(seq)
+    if db_status != "ok":
+        if _unchecked_override_on():
+            _warn_missing_index_once(db_index_problems())
+            return False, "novelty_unchecked_override", db_status
+        return False, "novelty_index_error", db_status
     if hit:
         return False, f"9mer_hit_{source}", (
             f"shares 9-mer {kmer!r} with {source} (accession={accession!r}, "
@@ -316,6 +339,27 @@ def preflight_gateway_check() -> str | None:
     return None
 
 
+def preflight_novelty_index_check() -> str | None:
+    """T11: this script forces NOVELTY_MODE=1 at import, so classify_rejection
+    now rejects EVERY candidate with category "novelty_index_error" if the
+    9-mer index is unavailable -- the run would otherwise burn every attempt
+    rejecting candidates for an invisible reason. Returns None if both
+    index files are present (or NOVELTY_ALLOW_UNCHECKED is explicitly set,
+    in which case a loud warning is printed instead of stopping); otherwise
+    an error message naming the missing file(s)."""
+    problems = db_index_problems()
+    if not problems:
+        return None
+    if _unchecked_override_on():
+        _warn_missing_index_once(problems)
+        return None
+    return (
+        f"9-mer novelty index unavailable: {'; '.join(problems)}. "
+        f"Run scripts/build_novelty_index.py, or set {NOVELTY_ALLOW_UNCHECKED_ENV}=1 "
+        f"to proceed with every result marked unchecked (development only)."
+    )
+
+
 def select_final_five(all_accepted: list[dict]) -> list[dict]:
     """One per length bin (LENGTH_RANGES order) -- the first accepted
     candidate in each bin -- plus one more, the next chronologically
@@ -360,6 +404,11 @@ def main() -> None:
     if preflight_error:
         print(f"STOP: gateway preflight check failed -- {preflight_error}")
         print("Not running the batch. Fix the gateway (fresh tunnel URL in .env) and re-run.")
+        return
+
+    novelty_preflight_error = preflight_novelty_index_check()
+    if novelty_preflight_error:
+        print(f"STOP: novelty preflight check failed -- {novelty_preflight_error}")
         return
 
     preset = ACTIVITY_PRESET_MAP[ACTIVITY]  # 'amp'
@@ -610,8 +659,10 @@ def main() -> None:
               "(illustrates the gap Step G's notes describe -- exact k-mer matching misses divergent homologs):")
         any_flagged = False
         for r in all_accepted_rows:
-            hit, *_ = shares_db_kmer(r["Sequence"])
+            hit, _source, _accession, _kmer, _other, db_status = shares_db_kmer(r["Sequence"])
             ident, cov = r.get("BLAST identity %", ""), r.get("BLAST coverage", "")
+            if db_status != "ok":
+                continue  # T11: "not checked" is not the same as "no hit" -- skip, don't misreport
             if not hit and ident != "" and ident >= 70 and cov != "" and cov >= 0.8:
                 any_flagged = True
                 print(f"  {r['Sequence']}: BLAST identity={ident}% coverage={cov} "

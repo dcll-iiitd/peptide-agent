@@ -49,6 +49,39 @@ def novelty_mode_on() -> bool:
     return os.environ.get("NOVELTY_MODE", "0") == "1"
 
 
+# T11 (.claude/next_tasks.md, 13 Dec 2026, "Novelty fails closed"): T10
+# found shares_db_kmer() returns the exact same (False, None, None, None,
+# False) shape whether it genuinely checked and found nothing, or the 9-mer
+# index files were simply missing -- silently "fails open". An explicit,
+# opt-in override for development machines that don't have the (large,
+# gitignored) index files: still never treated as "accepted", only ever
+# "unchecked", and only ever activated with a loud warning.
+NOVELTY_ALLOW_UNCHECKED_ENV = "NOVELTY_ALLOW_UNCHECKED"
+
+_warned_unchecked_override = False
+
+
+def _unchecked_override_on() -> bool:
+    return os.environ.get(NOVELTY_ALLOW_UNCHECKED_ENV, "0") == "1"
+
+
+def _warn_missing_index_once(problems: list[str]) -> None:
+    """Prints once per process (not once per candidate) -- a batch run can
+    call the 9-mer check thousands of times."""
+    global _warned_unchecked_override
+    if _warned_unchecked_override:
+        return
+    _warned_unchecked_override = True
+    print(
+        "=" * 70 + "\n"
+        f"[novelty] WARNING: {NOVELTY_ALLOW_UNCHECKED_ENV}=1 -- the 9-mer "
+        f"novelty database is unavailable ({'; '.join(problems)}).\n"
+        "[novelty] Continuing with novelty UNCHECKED. Every affected "
+        "result is marked unchecked, never accepted. Do not use this "
+        "override for a real run.\n" + "=" * 70
+    )
+
+
 def _default_max_run() -> int:
     return int(os.environ.get("NOVELTY_MAX_RUN", "6"))
 
@@ -172,8 +205,21 @@ def is_copy_like(
     # own dataset) applies wherever NOVELTY_MODE applies, independent of
     # whether a `refs` argument was given (it doesn't need one — it checks
     # against the two on-disk indexes, not the reference/RAG set above).
-    if novelty_mode_on() and shares_db_kmer(seq)[0]:
-        return True
+    #
+    # T11: status != "ok" means the index couldn't actually be checked
+    # (missing/failed to load) -- fails CLOSED (treated as copy-like, i.e.
+    # excluded from best/passing) rather than the old silent fail-open.
+    # The NOVELTY_ALLOW_UNCHECKED override does not change this outcome,
+    # only whether a loud warning is printed -- "unchecked" is still never
+    # "accepted".
+    if novelty_mode_on():
+        hit, _source, _accession, _kmer, _other, status = shares_db_kmer(seq)
+        if status != "ok":
+            if _unchecked_override_on():
+                _warn_missing_index_once(db_index_problems())
+            return True
+        if hit:
+            return True
 
     return False
 
@@ -328,6 +374,7 @@ _DB_AMPSPHERE_FASTA_DEFAULT = "data/novelty_corpus/fasta/ampsphere.faa"
 _DB_DATASET_JSONL_DEFAULT = "data/peptides_with_length.jsonl"
 
 _db_indexes: dict | None = None  # lazily loaded, cached; {} means "unavailable"
+_db_index_problems: list[str] | None = None  # T11: which file(s)/why, [] means both ok
 
 
 def _db_k() -> int:
@@ -364,14 +411,16 @@ def _db_valid_runs(seq: str):
 
 
 def _load_db_indexes() -> dict:
-    global _db_indexes
+    global _db_indexes, _db_index_problems
     if _db_indexes is not None:
         return _db_indexes
 
+    problems: list[str] = []
     try:
         import numpy as np
     except ImportError:
-        _db_indexes = {}
+        problems.append("numpy not installed")
+        _db_indexes, _db_index_problems = {}, problems
         return _db_indexes
 
     index_dir = os.environ.get("NOVELTY_DB_INDEX_DIR", _DB_INDEX_DIR_DEFAULT)
@@ -379,16 +428,30 @@ def _load_db_indexes() -> dict:
     for source in _DB_SOURCES:
         path = os.path.join(index_dir, f"{source}_9mer.npy")
         if not os.path.exists(path):
+            problems.append(path)
             continue
         try:
             # mmap_mode="r": per novelty_corpus.md Step D, these arrays
             # (up to ~20M int64 entries for AMPSphere) are meant to be
             # memory-mapped at query time, not loaded fully into RAM.
             loaded[source] = np.load(path, mmap_mode="r")
-        except Exception:
+        except Exception as exc:
+            problems.append(f"{path} (load failed: {exc})")
             continue
     _db_indexes = loaded
+    _db_index_problems = problems
     return _db_indexes
+
+
+def db_index_problems() -> list[str]:
+    """T11: which required 9-mer index file(s) are missing or failed to
+    load, named by path (plus any load-exception text). Empty list means
+    both sources are genuinely available. This is the single source of
+    truth shares_db_kmer/is_copy_like/classify_rejection use to tell
+    "checked, no hit" apart from "couldn't check" -- T10 found the old
+    code silently returned the exact same shape for both."""
+    _load_db_indexes()
+    return list(_db_index_problems or [])
 
 
 def _first_accession_for_kmer(source: str, kmer: str) -> str | None:
@@ -475,7 +538,9 @@ def db_rejects(seq: str, source: str, k: int | None = None) -> bool:
     return False
 
 
-def shares_db_kmer(seq: str, k: int | None = None) -> tuple[bool, str | None, str | None, str | None, bool]:
+def shares_db_kmer(
+    seq: str, k: int | None = None
+) -> tuple[bool, str | None, str | None, str | None, bool, str]:
     """Checks `seq` against the two 9-mer database indexes built by
     scripts/build_novelty_index.py (novelty_corpus.md Step D).
 
@@ -484,7 +549,7 @@ def shares_db_kmer(seq: str, k: int | None = None) -> tuple[bool, str | None, st
     k-mer that hits either index, checks sources in order dataset-then-
     AMPSphere and returns on the first hit.
 
-    Returns (hit, source, accession, kmer, also_in_other_source):
+    Returns (hit, source, accession, kmer, also_in_other_source, status):
       - hit: whether any k-mer matched either source
       - source: which source matched first ("dataset" or "ampsphere")
       - accession: the opaque accession/header string containing that
@@ -494,20 +559,31 @@ def shares_db_kmer(seq: str, k: int | None = None) -> tuple[bool, str | None, st
         the source that didn't win -- a plain bool, not a second accession
         lookup (PhD correction, 2026-11-27: "log the first matching
         source... and also record whether the other source matches too")
+      - status: "ok" when a real check ran (hit may be True or False, and
+        seq-too-short-to-check-at-all also reports "ok" -- there is
+        nothing wrong with the index in that case, just nothing to check),
+        or "error:missing_index:<path(s)>" when one or both 9-mer index
+        files are missing or failed to load.
 
-    k defaults to NOVELTY_DB_K (default 9). Fails open — returns
-    (False, None, None, None, False) — if numpy or the index files aren't
-    available, or seq is empty/shorter than k. Never blocks generation.
+    T11 (.claude/next_tasks.md, 13 Dec 2026): previously returned the
+    exact same (False, None, None, None, False) shape whether the check
+    genuinely ran and found nothing, or the index files were simply
+    missing -- silently "failing open". `status` makes that distinction
+    explicit; this function itself never decides accept/reject for that
+    case, callers do (see is_copy_like, scripts/generate_novel_batch.py's
+    classify_rejection). k defaults to NOVELTY_DB_K (default 9). Never
+    raises; never blocks generation.
     """
     if k is None:
         k = _db_k()
-    no_hit = (False, None, None, None, False)
+    no_hit_ok = (False, None, None, None, False, "ok")
     if not seq or len(seq) < k:
-        return no_hit
+        return no_hit_ok
 
     indexes = _load_db_indexes()
-    if not indexes:
-        return no_hit
+    problems = db_index_problems()
+    if problems:
+        return (False, None, None, None, False, "error:missing_index:" + "; ".join(problems))
 
     import numpy as np
 
@@ -531,8 +607,8 @@ def shares_db_kmer(seq: str, k: int | None = None) -> tuple[bool, str | None, st
                         pos2 = np.searchsorted(other_arr, packed)
                         other_hit = bool(pos2 < len(other_arr) and other_arr[pos2] == packed)
                     accession = _first_accession_for_kmer(source, kmer)
-                    return True, source, accession, kmer, other_hit
-    return no_hit
+                    return True, source, accession, kmer, other_hit, "ok"
+    return no_hit_ok
 
 
 # == Optional k-mer database check (NOVELTY_CHECK_DB=1, default off) ========

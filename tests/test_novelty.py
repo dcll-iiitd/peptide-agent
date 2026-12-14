@@ -329,11 +329,12 @@ class TestSharesDbKmer:
         real_kmer = seq[:9]  # 'KKVKSIFKK' from the real first record
         candidate = "AAAA" + real_kmer + "AAAA"
 
-        hit, source, accession, kmer, _other = shares_db_kmer(candidate)
+        hit, source, accession, kmer, _other, status = shares_db_kmer(candidate)
         assert hit is True
         assert source == "ampsphere"
         assert accession == header
         assert kmer == real_kmer
+        assert status == "ok"
 
     def test_one_residue_changed_inside_kmer_passes(self):
         _header, seq = _read_first_ampsphere_record()
@@ -374,11 +375,12 @@ class TestSharesDbKmer:
         from scripts.build_novelty_index import unpack_kmer
 
         kmer = unpack_kmer(int(shared_packed))
-        hit, source, _accession, found_kmer, other_hit = shares_db_kmer("AAAA" + kmer + "AAAA")
+        hit, source, _accession, found_kmer, other_hit, status = shares_db_kmer("AAAA" + kmer + "AAAA")
         assert hit is True
         assert source == "dataset"
         assert found_kmer == kmer
         assert other_hit is True
+        assert status == "ok"
 
 
 @requires_db_corpus
@@ -422,6 +424,277 @@ class TestDbRejectsHelper:
 
     def test_negative_case(self):
         assert db_rejects("QQQQQQQQQQQQ", "ampsphere", k=9) in (True, False)  # must not raise
+
+
+class TestNoveltyFailsClosed:
+    @pytest.fixture(autouse=True)
+    def _reset_db_index_cache(self, monkeypatch):
+        """_load_db_indexes() caches _db_indexes/_db_index_problems at
+        module level after the first call -- without resetting these
+        between tests, whichever test runs first would freeze the result
+        for every test after it in the same process."""
+        import backend.novelty as _novelty_mod
+
+        monkeypatch.setattr(_novelty_mod, "_db_indexes", None)
+        monkeypatch.setattr(_novelty_mod, "_db_index_problems", None)
+        monkeypatch.setattr(_novelty_mod, "_warned_unchecked_override", False)
+
+    def test_both_indexes_missing_reports_error_status(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("NOVELTY_DB_INDEX_DIR", str(tmp_path))  # empty dir
+        hit, source, accession, kmer, other_hit, status = shares_db_kmer("AAAAKKVKSIFKKAAAA")
+        assert hit is False
+        assert source is None and accession is None and kmer is None and other_hit is False
+        assert status.startswith("error:missing_index:")
+        assert "dataset_9mer.npy" in status
+        assert "ampsphere_9mer.npy" in status
+
+    def test_one_index_missing_still_reports_error(self, monkeypatch, tmp_path):
+        """T11 says 'if an index is missing' (singular) -- one present,
+        one missing must still fail closed, not pass just because the
+        other source happens to be available."""
+        if not os.path.exists(os.path.join(DB_INDEX_DIR, "dataset_9mer.npy")):
+            pytest.skip("novelty corpus/index not built")
+        import shutil
+
+        shutil.copy(
+            os.path.join(DB_INDEX_DIR, "dataset_9mer.npy"), tmp_path / "dataset_9mer.npy"
+        )
+        monkeypatch.setenv("NOVELTY_DB_INDEX_DIR", str(tmp_path))
+        _hit, *_rest, status = shares_db_kmer("AAAAKKVKSIFKKAAAA")
+        assert status.startswith("error:missing_index:")
+        assert "ampsphere_9mer.npy" in status
+        assert "dataset_9mer.npy" not in status  # dataset IS present -- not a problem
+
+    @requires_db_corpus
+    def test_both_indexes_present_reports_ok(self, monkeypatch):
+        monkeypatch.setenv("NOVELTY_DB_INDEX_DIR", DB_INDEX_DIR)
+        _hit, *_rest, status = shares_db_kmer("AAAAKKVKSIFKKAAAA")
+        assert status == "ok"
+
+    def test_is_copy_like_fails_closed_when_index_missing(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("NOVELTY_MODE", "1")
+        monkeypatch.setenv("NOVELTY_DB_INDEX_DIR", str(tmp_path))
+        # An ordinary, non-copy, non-repetitive sequence -- would be
+        # "not copy-like" (False) if the index were present and clean
+        # (see test_genuine_sequence_is_not_copy_like above).
+        assert is_copy_like("KSGKANLLYCNQFGGLLVSWNQTVNLCAVP") is True
+
+    def test_mode_off_unaffected_by_missing_index(self, monkeypatch, tmp_path):
+        """'NOVELTY_MODE off leaves behavior identical to today' is a
+        separate, pre-existing contract (test_refs_param_is_noop_when_
+        novelty_mode_off) that T11 does not touch -- the fail-closed fix
+        only changes what happens when novelty_mode_on() is True."""
+        monkeypatch.setenv("NOVELTY_DB_INDEX_DIR", str(tmp_path))
+        assert "NOVELTY_MODE" not in os.environ
+        assert is_copy_like("KSGKANLLYCNQFGGLLVSWNQTVNLCAVP") is False
+
+    def test_override_marks_unchecked_not_accepted(self, monkeypatch, tmp_path, capsys):
+        monkeypatch.setenv("NOVELTY_MODE", "1")
+        monkeypatch.setenv("NOVELTY_DB_INDEX_DIR", str(tmp_path))
+        monkeypatch.setenv("NOVELTY_ALLOW_UNCHECKED", "1")
+        # Still excluded (True = copy-like/excluded) -- "unchecked" must
+        # never be treated as "accepted", override or not.
+        assert is_copy_like("KSGKANLLYCNQFGGLLVSWNQTVNLCAVP") is True
+        captured = capsys.readouterr()
+        assert "WARNING" in captured.out
+        assert "UNCHECKED" in captured.out
+
+
+class TestClassifyRejectionFailsClosed:
+    """scripts/generate_novel_batch.py's classify_rejection -- the function
+    that populates the 'Novelty accepted' report column in the batch
+    scripts (T10 found this silently said 'accepted' for an unchecked
+    candidate)."""
+
+    @pytest.fixture(autouse=True)
+    def _reset_db_index_cache(self, monkeypatch):
+        import backend.novelty as _novelty_mod
+
+        monkeypatch.setattr(_novelty_mod, "_db_indexes", None)
+        monkeypatch.setattr(_novelty_mod, "_db_index_problems", None)
+        monkeypatch.setattr(_novelty_mod, "_warned_unchecked_override", False)
+
+    def _novel_amp_sequence(self) -> str:
+        return MUST_PASS[0]
+
+    def test_mode_off_marked_not_checked_not_accepted(self, monkeypatch):
+        from scripts.generate_novel_batch import classify_rejection
+
+        monkeypatch.setenv("NOVELTY_MODE", "0")
+        seq = self._novel_amp_sequence()
+        ok, category, _detail = classify_rejection(seq, "", [], [], [], False)
+        assert ok is False
+        assert category == "novelty_not_checked"
+
+    def test_missing_index_marked_error_not_accepted(self, monkeypatch, tmp_path):
+        from scripts.generate_novel_batch import classify_rejection
+
+        monkeypatch.setenv("NOVELTY_MODE", "1")
+        monkeypatch.setenv("NOVELTY_DB_INDEX_DIR", str(tmp_path))
+        seq = self._novel_amp_sequence()
+        ok, category, detail = classify_rejection(seq, "", [], [], [], False)
+        assert ok is False
+        assert category == "novelty_index_error"
+        assert "missing_index" in detail
+
+    @requires_db_corpus
+    def test_both_indexes_present_can_accept(self, monkeypatch):
+        from scripts.generate_novel_batch import classify_rejection
+
+        monkeypatch.setenv("NOVELTY_MODE", "1")
+        monkeypatch.setenv("NOVELTY_DB_INDEX_DIR", DB_INDEX_DIR)
+        seq = self._novel_amp_sequence()
+        ok, category, _detail = classify_rejection(seq, "", [], [], [], False)
+        assert ok is True
+        assert category is None
+
+    def test_override_marks_unchecked_not_accepted(self, monkeypatch, tmp_path, capsys):
+        from scripts.generate_novel_batch import classify_rejection
+
+        monkeypatch.setenv("NOVELTY_MODE", "1")
+        monkeypatch.setenv("NOVELTY_DB_INDEX_DIR", str(tmp_path))
+        monkeypatch.setenv("NOVELTY_ALLOW_UNCHECKED", "1")
+        seq = self._novel_amp_sequence()
+        ok, category, _detail = classify_rejection(seq, "", [], [], [], False)
+        assert ok is False
+        assert category == "novelty_unchecked_override"
+        captured = capsys.readouterr()
+        assert "WARNING" in captured.out
+
+
+class TestAgentStopsAtStartWhenIndexMissing:
+    def test_missing_index_stops_before_any_llm_call(self, monkeypatch):
+        import backend.agent as agent_mod
+
+        monkeypatch.setattr(agent_mod, "novelty_mode_on", lambda: True)
+        monkeypatch.setattr(
+            agent_mod, "db_index_problems",
+            lambda: ["data/novelty_corpus/index/dataset_9mer.npy",
+                     "data/novelty_corpus/index/ampsphere_9mer.npy"],
+        )
+        monkeypatch.setattr(
+            agent_mod.models, "generate",
+            lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not call the gateway")),
+        )
+
+        agent = agent_mod.PepForgeAgent(threshold=0.3, max_retries=3)
+        calls = []
+        result = agent.generate(
+            {"length": 20, "length_min": 16, "length_max": 25, "charge_min": 2,
+             "charge_max": 5, "hydro_min": 30, "hydro_max": 50, "activities": ["anti-bacterial"]},
+            on_attempt=calls.append,
+        )
+
+        assert result.sequence == ""
+        assert result.iterations == 0
+        assert "novelty index unavailable" in result.error
+        assert "dataset_9mer.npy" in result.error
+        assert "ampsphere_9mer.npy" in result.error
+        assert len(calls) == 1
+        assert "novelty index unavailable" in calls[0].issues[0]
+
+    def test_mode_off_proceeds_past_the_check(self, monkeypatch):
+        """Not exercising the full loop (that needs a gateway) -- agent.py
+        already wraps the real models.generate() call in its own broad
+        exception handling (an internal-retry/robustness feature, not
+        something to probe through), so this checks that execution reaches
+        _resolve_charge() -- cheap, pure, called immediately after the new
+        check and well before any RAG/LLM call -- instead of trying to
+        prove the gateway itself was never reached."""
+        import backend.agent as agent_mod
+
+        monkeypatch.setattr(agent_mod, "novelty_mode_on", lambda: False)
+        monkeypatch.setattr(agent_mod, "db_index_problems", lambda: ["some/missing/file.npy"])
+        monkeypatch.setattr(
+            agent_mod, "_resolve_charge",
+            lambda *a, **k: (_ for _ in ()).throw(RuntimeError("reached _resolve_charge -- check did not short-circuit, as expected when mode is off")),
+        )
+
+        agent = agent_mod.PepForgeAgent(threshold=0.3, max_retries=3)
+        with pytest.raises(RuntimeError, match="reached _resolve_charge"):
+            agent.generate({"length": 20, "length_min": 16, "length_max": 25,
+                             "charge_min": 2, "charge_max": 5, "hydro_min": 30, "hydro_max": 50})
+
+    def test_both_present_proceeds_past_the_check(self, monkeypatch):
+        import backend.agent as agent_mod
+
+        monkeypatch.setattr(agent_mod, "novelty_mode_on", lambda: True)
+        monkeypatch.setattr(agent_mod, "db_index_problems", lambda: [])
+        monkeypatch.setattr(
+            agent_mod, "_resolve_charge",
+            lambda *a, **k: (_ for _ in ()).throw(RuntimeError("reached _resolve_charge -- check did not short-circuit, as expected when both indexes are present")),
+        )
+
+        agent = agent_mod.PepForgeAgent(threshold=0.3, max_retries=3)
+        with pytest.raises(RuntimeError, match="reached _resolve_charge"):
+            agent.generate({"length": 20, "length_min": 16, "length_max": 25,
+                             "charge_min": 2, "charge_max": 5, "hydro_min": 30, "hydro_max": 50})
+
+
+class TestHarnessRagNodeStopsAtStartWhenIndexMissing:
+    def _state(self, **overrides):
+        from harness.state import create_initial_state
+
+        return create_initial_state(activity="anti-bacterial", length_min=16, length_max=25, **overrides)
+
+    def test_missing_index_raises_and_sets_state_before_any_rag_call(self, monkeypatch):
+        import backend.novelty as novelty_mod
+        import harness.graph as graph_mod
+
+        monkeypatch.setattr(novelty_mod, "novelty_mode_on", lambda: True)
+        monkeypatch.setattr(
+            novelty_mod, "db_index_problems",
+            lambda: ["data/novelty_corpus/index/dataset_9mer.npy",
+                     "data/novelty_corpus/index/ampsphere_9mer.npy"],
+        )
+        monkeypatch.setattr(
+            graph_mod, "rag_retrieval_tool",
+            type("X", (), {"invoke": staticmethod(
+                lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not call RAG/LLM tools"))
+            )})(),
+        )
+
+        state = self._state()
+        with pytest.raises(RuntimeError, match="novelty index unavailable"):
+            graph_mod.rag_node(state)
+
+        assert "novelty index unavailable" in state["error"]
+        assert "dataset_9mer.npy" in state["error"]
+        assert state["status"] == "failed"
+
+    def test_mode_off_proceeds_past_the_check(self, monkeypatch):
+        import backend.novelty as novelty_mod
+        import harness.graph as graph_mod
+
+        monkeypatch.setattr(novelty_mod, "novelty_mode_on", lambda: False)
+        monkeypatch.setattr(novelty_mod, "db_index_problems", lambda: ["some/missing/file.npy"])
+        monkeypatch.setattr(
+            graph_mod, "rag_retrieval_tool",
+            type("X", (), {"invoke": staticmethod(
+                lambda *a, **k: (_ for _ in ()).throw(RuntimeError("reached RAG retrieval -- check did not short-circuit, as expected when mode is off"))
+            )})(),
+        )
+
+        state = self._state()
+        with pytest.raises(RuntimeError, match="reached RAG retrieval"):
+            graph_mod.rag_node(state)
+
+    def test_both_present_proceeds_past_the_check(self, monkeypatch):
+        import backend.novelty as novelty_mod
+        import harness.graph as graph_mod
+
+        monkeypatch.setattr(novelty_mod, "novelty_mode_on", lambda: True)
+        monkeypatch.setattr(novelty_mod, "db_index_problems", lambda: [])
+        monkeypatch.setattr(
+            graph_mod, "rag_retrieval_tool",
+            type("X", (), {"invoke": staticmethod(
+                lambda *a, **k: (_ for _ in ()).throw(RuntimeError("reached RAG retrieval -- check did not short-circuit, as expected when both indexes are present"))
+            )})(),
+        )
+
+        state = self._state()
+        with pytest.raises(RuntimeError, match="reached RAG retrieval"):
+            graph_mod.rag_node(state)
 
 
 # == Step I: hand-computed charge/hydrophobic/GRAVY helper checks ===========

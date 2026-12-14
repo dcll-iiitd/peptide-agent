@@ -88,6 +88,7 @@ from scripts.generate_novel_batch import (
     compute_hydro_pct,
     db_status_str,
     preflight_gateway_check,
+    preflight_novelty_index_check,
     rel_run_fraction,
 )
 
@@ -203,6 +204,11 @@ def main() -> None:
     preflight_error = preflight_gateway_check()
     if preflight_error:
         print(f"STOP: gateway preflight check failed -- {preflight_error}")
+        return
+
+    novelty_preflight_error = preflight_novelty_index_check()
+    if novelty_preflight_error:
+        print(f"STOP: novelty preflight check failed -- {novelty_preflight_error}")
         return
 
     preset = ACTIVITY_PRESET_MAP[ACTIVITY]

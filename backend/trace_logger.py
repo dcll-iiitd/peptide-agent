@@ -323,15 +323,20 @@ class TraceLogger:
         else:
             lines.append("RULEBOOK ISSUES (0): none")
 
-        # novelty_corpus.md Step E: db_hit is shares_db_kmer()'s 5-tuple
-        # (hit, source, accession, kmer, also_in_other_source), passed by
-        # the caller only when NOVELTY_MODE is on -- None otherwise, so
-        # this block is silent (no behavior/output change) when the flag
-        # is off.
+        # novelty_corpus.md Step E / T11 (13 Dec 2026): db_hit is
+        # shares_db_kmer()'s 6-tuple (hit, source, accession, kmer,
+        # also_in_other_source, status), passed by the caller only when
+        # NOVELTY_MODE is on -- None otherwise, so this block is silent (no
+        # behavior/output change) when the flag is off. status != "ok"
+        # means the index couldn't actually be checked (missing/failed to
+        # load) -- logged explicitly, never folded into "No hit" (T10
+        # found that conflation hid a silent fail-open).
         if db_hit is not None:
-            hit, source, accession, kmer, other_hit = db_hit
+            hit, source, accession, kmer, other_hit, status = db_hit
             lines += ["", "DATABASE 9-MER CHECK (NOVELTY_MODE)"]
-            if hit:
+            if status != "ok":
+                lines.append(f"  NOT CHECKED: {status}")
+            elif hit:
                 lines.append(f"  HIT: source={source}  accession={accession}  kmer={kmer}")
                 lines.append(f"  Also present in other source: {other_hit}")
             else:

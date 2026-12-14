@@ -403,6 +403,16 @@ async function runGeneration(spec) {
       hideHitlPanel();
       currentHitlThreadId = null;
       hideLoading();
+      // T11b2 (.claude/next_tasks.md, 13 Dec 2026): legacy's "final" event
+      // now carries result.error for the one case generate() can stop
+      // before producing a sequence (NOVELTY_MODE on + missing 9-mer
+      // index) — reuse the same error card onError below already shows,
+      // instead of rendering a blank best-candidate card with no reason.
+      if (evt.result && evt.result.error) {
+        setStepState(lastRunningStepKey || 'generation', 'failed');
+        showErrorCard(evt.result.error, { retry: true });
+        return;
+      }
       setStepState('refinement', 'completed');
       setStepState('post_hoc', 'completed');
       setStepState('output_guardrail', 'completed');

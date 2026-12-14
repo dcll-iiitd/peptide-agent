@@ -79,6 +79,32 @@ class CommandRequest(BaseModel):
 
 # ── SSE streaming endpoint ───────────────────────────────────────────────────
 
+def _legacy_result_payload(r: AgentResult) -> dict:
+    """The `result` dict the legacy SSE final event sends over the wire.
+    Pure/sync -- pulled out of _generate_stream (an async generator wrapped
+    in threading/queue plumbing) so it's testable without any of that.
+
+    T11b2 (.claude/next_tasks.md, 13 Dec 2026): error is only non-None when
+    generate() stopped before producing a sequence (currently: NOVELTY_MODE
+    on + the 9-mer index missing, see backend/agent.py) -- previously this
+    payload had no field for that at all, so a missing index showed up as
+    just a blank sequence with no reason anywhere in the response."""
+    return {
+        "sequence": r.sequence,
+        "score": r.score,
+        "rulebook_score": r.rulebook_score,
+        "reference_used": r.reference_used,
+        "components": r.components,
+        "rulebook": r.rulebook,
+        "iterations": r.iterations,
+        "trace": r.trace,
+        "time_seconds": r.time_seconds,
+        "rag_examples_used": r.rag_examples_used,
+        "rag_sequences": r.rag_sequences,
+        "error": r.error or None,
+    }
+
+
 async def _generate_stream(req: GenerateRequest) -> AsyncIterator[dict]:
     task = req.model_dump()
     if req.reference is None:
@@ -149,19 +175,7 @@ async def _generate_stream(req: GenerateRequest) -> AsyncIterator[dict]:
         r = result_holder[0]
         final = {
             "type": "final",
-            "result": {
-                "sequence": r.sequence,
-                "score": r.score,
-                "rulebook_score": r.rulebook_score,
-                "reference_used": r.reference_used,
-                "components": r.components,
-                "rulebook": r.rulebook,
-                "iterations": r.iterations,
-                "trace": r.trace,
-                "time_seconds": r.time_seconds,
-                "rag_examples_used": r.rag_examples_used,
-                "rag_sequences": r.rag_sequences,
-            }
+            "result": _legacy_result_payload(r),
         }
 
         # pLDDT scoring — additive only, computed once on the final sequence,

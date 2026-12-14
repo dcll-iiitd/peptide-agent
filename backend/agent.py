@@ -10,7 +10,10 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from . import models
-from .novelty import build_reference_set, is_copy_like, novelty_break, novelty_mode_on, shares_db_kmer
+from .novelty import (
+    _unchecked_override_on, _warn_missing_index_once, build_reference_set,
+    db_index_problems, is_copy_like, novelty_break, novelty_mode_on, shares_db_kmer,
+)
 from .rulebook import validate_sequence, rulebook_score, HYDROPHOBIC_AAS
 from .peptide_bleu import peptide_metric, score_components, ACTIVITY_WEIGHTS
 from .prompt_builder import build_prompt, get_system_prompt, _resolve_charge
@@ -300,6 +303,11 @@ class AgentResult:
     reference_used: str = ''
     rag_examples_used: int = 0
     rag_sequences: list = field(default_factory=list)
+    # T11b (.claude/next_tasks.md, 13 Dec 2026): non-empty only when
+    # generate() stopped before doing any work because NOVELTY_MODE is on
+    # and the 9-mer index is unavailable -- names the missing file(s).
+    # Empty string for every other call path (default, unchanged).
+    error: str = ''
 
 
 class PepForgeAgent:
@@ -487,6 +495,43 @@ class PepForgeAgent:
         on_attempt: optional callback(AttemptLog) for SSE streaming
         """
         t0 = time.time()
+
+        # T11b (.claude/next_tasks.md, 13 Dec 2026): close the gap T11 left
+        # open -- T11 made is_copy_like() fail closed candidate-by-candidate
+        # once generation is already under way, but with NOVELTY_MODE on and
+        # the index genuinely missing, every candidate would still get
+        # generated (burning real LLM calls) only to be silently excluded
+        # from best/passing one at a time, with no visible reason anywhere.
+        # Stop here, before any RAG/LLM call, with a reason naming the
+        # missing file(s). Returns normally (never raises) so server.py's
+        # _generate_stream — which does not await the executor future
+        # agent.generate() runs in, unlike harness/sse_bridge.py — can't
+        # turn a raised exception here into a silent hang; on_attempt (when
+        # provided) still delivers the reason as a real SSE "attempt" event
+        # via the existing, unmodified on_attempt -> queue wiring.
+        if novelty_mode_on():
+            problems = db_index_problems()
+            if problems and _unchecked_override_on():
+                # NOVELTY_ALLOW_UNCHECKED=1: warn loudly, then fall through
+                # and let generation proceed -- same "unchecked, never
+                # accepted" contract T11's is_copy_like/classify_rejection
+                # already give this override; it must not hard-stop here.
+                _warn_missing_index_once(problems)
+            elif problems:
+                reason = f"novelty index unavailable: {'; '.join(problems)}"
+                logger.error("[novelty] %s -- stopping before generation", reason)
+                if on_attempt:
+                    on_attempt(AttemptLog(
+                        n=0, sequence='', score=None, issues=[reason], passed=False,
+                        mode='error', weakest='', delta_score=0.0,
+                    ))
+                return AgentResult(
+                    sequence='', score=None, rulebook_score=0.0, components={}, rulebook={},
+                    iterations=0, trace=[{"mode": "error", "issues": [reason]}],
+                    time_seconds=time.time() - t0, reference_used='', rag_examples_used=0,
+                    rag_sequences=[], error=reason,
+                )
+
         max_retries = task.get('max_retries', self.max_retries)
         threshold   = task.get('threshold', self.threshold)
         activities  = task.get('activities', [])
