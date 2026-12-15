@@ -111,7 +111,10 @@ def _get_ranges(task: dict) -> tuple[int, int, int, int, int, int]:
     return len_lo, len_hi, charge_lo, charge_hi, hydro_lo, hydro_hi
 
 
-_ANCHOR_CHARGE_AA = {'K': 1, 'R': 1, 'D': -1, 'E': -1}
+# T6: sourced from aa_tables.CHARGE instead of the hand-written
+# {'K': 1, 'R': 1, 'D': -1, 'E': -1} -- same values (K/R=+1, D/E=-1, every
+# other residue 0), so the computed ref_charge number is unchanged.
+_ANCHOR_CHARGE_AA = aa_tables.CHARGE
 # Rulebook v3.0 Step D3: sourced from aa_tables.HYDROPHOBIC (A F I L M V W)
 # instead of the hand-written 'LIVFWMAYC' (which included Y and C). This
 # changes the computed ref_hydro number for any reference containing Y or

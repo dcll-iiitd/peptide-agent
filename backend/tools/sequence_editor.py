@@ -16,7 +16,9 @@ from ..novelty import novelty_mode_on
 from ..rulebook import validate_sequence
 
 VALID_AA  = set("ACDEFGHIKLMNPQRSTVWY")
-CHARGE_AA = {'K': 1, 'R': 1, 'D': -1, 'E': -1}
+# T6: sourced from aa_tables.CHARGE instead of a hand-written dict -- same
+# values (K/R=+1, D/E=-1, every other residue 0).
+CHARGE_AA = aa_tables.CHARGE
 # Rulebook v3.0 Step D3: sourced from aa_tables.HYDROPHOBIC instead of the
 # hand-written 'LIVFWMAYC' (which included Y and C) -- this changes the
 # computed hydro% that fix_hydrophobicity()/build_edit_prompt()/

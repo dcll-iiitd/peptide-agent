@@ -10,19 +10,21 @@ import traceback as _traceback
 from datetime import datetime
 from pathlib import Path
 
+from .aa_tables import AROMATIC, MW
+
 _LOG_DIR  = Path(__file__).parent.parent / "logs"
 _LOG_FILE = _LOG_DIR / "generation_trace.log"
 _SEP      = "=" * 60
 _RULEBOOK_VERSION = "rulebook v3.0 (files dated 9 Dec 2026)"
 
-# Amino acid residue weights (average Da) — display only, not used in scoring
-_AA_WEIGHTS: dict[str, float] = {
-    'A':  89.1, 'R': 174.2, 'N': 132.1, 'D': 133.1, 'C': 121.2,
-    'E': 147.1, 'Q': 146.2, 'G':  75.1, 'H': 155.2, 'I': 131.2,
-    'L': 131.2, 'K': 146.2, 'M': 149.2, 'F': 165.2, 'P': 115.1,
-    'S': 105.1, 'T': 119.1, 'W': 204.2, 'Y': 181.2, 'V': 117.1,
-}
-_AROMATIC = frozenset('FWYH')
+# T6: amino acid residue weights (average Da) — display only, not used in
+# scoring. Sourced from aa_tables.MW instead of a hand-typed copy; this
+# changes G from 75.1 (this file's old value) to 75.0 (aa_tables.MW's
+# value) -- a log-display-only drift fix, every other residue unchanged.
+_AA_WEIGHTS: dict[str, float] = MW
+# T6: sourced from aa_tables.AROMATIC (F/W/Y) instead of this file's own
+# F/W/Y/H set -- H no longer counts as aromatic in the logged display.
+_AROMATIC = AROMATIC
 _EXTRACT_RE_SRC = r'[ACDEFGHIKLMNPQRSTVWY]{5,}'
 
 
@@ -44,7 +46,7 @@ def _mol_weight(seq: str) -> float:
 
 
 def _aromaticity(seq: str) -> float:
-    """Percentage of aromatic residues (F/W/Y/H)."""
+    """Percentage of aromatic residues (F/W/Y)."""
     if not seq:
         return 0.0
     return round(sum(1 for aa in seq if aa in _AROMATIC) / len(seq) * 100, 1)

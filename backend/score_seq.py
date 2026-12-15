@@ -8,7 +8,7 @@
 
 from backend.peptide_bleu import peptide_metric, score_components
 from backend.rulebook     import validate_sequence
-from backend.aa_tables    import HYDROPHOBIC
+from backend.aa_tables    import CHARGE, HYDROPHOBIC
 
 # =============================================================================
 # FILL IN YOUR SEQUENCES HERE
@@ -49,7 +49,9 @@ MODELS = ["our_agent", "claude", "chatgpt", "gemini"]
 # SCORING — no need to change anything below
 # =============================================================================
 
-CHARGE_AA = {'K': 1, 'R': 1, 'D': -1, 'E': -1}
+# T6: sourced from aa_tables.CHARGE instead of a hand-written dict -- same
+# values (K/R=+1, D/E=-1, every other residue 0).
+CHARGE_AA = CHARGE
 # Rulebook v3.0 Step D3: sourced from aa_tables.HYDROPHOBIC instead of the
 # hand-written 'LIVFWMAYC' (which included Y and C) -- this only changes
 # the printed hy_str column below, never a pass/fail decision (rulebook()
