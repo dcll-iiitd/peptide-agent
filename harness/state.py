@@ -119,22 +119,28 @@ class AgentState(TypedDict):
     helix_pct: Optional[float]
     novelty_score: Optional[float]
     closest_match: Optional[str]
-    # Frontend redesign Phase 2 decision 2 — close the harness/legacy
-    # Structure+Novelty field gap documented in frontend/AUDIT.md Q17-19.
+    # Closes the harness/legacy Structure+Novelty field gap documented in
+    # frontend/AUDIT.md Q17-19.
     pdb_string: Optional[str]
     plddt_confidence: Optional[str]
-    # Phase 8h (frontend_phase8h_structure.md) — real reason string when
-    # pLDDT/ESMFold fails (same "interpretation" key legacy's plddt_interp
-    # already surfaces); was previously dropped entirely on this path.
+    # Real reason string when pLDDT/ESMFold fails (same "interpretation"
+    # key legacy's plddt_interp already surfaces); was previously dropped
+    # entirely on this path.
     plddt_interp: Optional[str]
     sheet_pct: Optional[float]
     coil_pct: Optional[float]
     novelty_label: Optional[str]
-    # Phase 8c (frontend_phase8c_novelty.md) — "blast" or "faiss_fallback",
-    # from novelty_tool's new "source" field (harness/novelty.py), so the
-    # UI can label FAISS-fallback results as a property-space nearest
-    # neighbor rather than true sequence alignment.
+    # "blast" or "faiss_fallback", from novelty_tool's new "source" field
+    # (harness/novelty.py), so the UI can label FAISS-fallback results as
+    # a property-space nearest neighbor rather than true sequence
+    # alignment.
     novelty_source: Optional[str]
+    # backend.novelty_screen.screen()'s result dict, or None when
+    # NOVELTY_SCREEN is explicitly "0" (on by default now) or the
+    # sequence is empty. Additive only, same contract as
+    # novelty_score/closest_match above: never influences candidate
+    # selection, retries, or prompts.
+    novelty_screen: Optional[dict]
     # Decision 8 — per-residue secondary structure string (e.g. "HHHCCSS...")
     # for the Structure tab's residue strip. Confirmed present on dssp_tool's
     # return dict (backend/dssp_scorer.py) before adding this field.
@@ -202,6 +208,7 @@ def create_initial_state(**overrides) -> AgentState:
         "coil_pct": None,
         "novelty_label": None,
         "novelty_source": None,
+        "novelty_screen": None,
         "ss_string": None,
         "early_stop": False,
         "error": None,

@@ -9,6 +9,7 @@
 from backend.peptide_bleu import peptide_metric, score_components
 from backend.rulebook     import validate_sequence
 from backend.aa_tables    import CHARGE, HYDROPHOBIC
+from backend.class_windows import windows_for_task
 
 # =============================================================================
 # FILL IN YOUR SEQUENCES HERE
@@ -81,7 +82,7 @@ def comps(ref, pred):
 def rulebook(pred, task={}):
     if not is_valid(pred) or pred.startswith("["):
         return {"passed": False, "issues": ["No valid sequence"]}
-    result = validate_sequence(pred.upper(), task)
+    result = validate_sequence(pred.upper(), task, class_windows=windows_for_task(task))
     return {
         "passed": result.get("valid", False),
         "issues": result.get("issues", [])

@@ -260,11 +260,34 @@ async def _generate_stream(req: GenerateRequest) -> AsyncIterator[dict]:
                     "blast_available":  blast.get("blast_available"),
                     "db_exists":        blast.get("db_exists"),
                     "error":            blast.get("error"),
+                    # Rule: display the closest match on both pages for
+                    # consistency -- same field name blast_scorer.
+                    # assess_novelty() already returns, previously
+                    # dropped on this route entirely (frontend/pages/
+                    # GeneratePage.js hardcoded null for it with a "no
+                    # closest_match field at all" comment that was true
+                    # until now).
+                    "closest_match_sequence": blast.get("closest_match_sequence"),
+                    "closest_match_id":       blast.get("closest_match_id"),
+                    "closest_match_source":   blast.get("closest_match_source"),
                 }
             else:
                 final["result"]["blast_similarity"] = None
         except Exception:
             final["result"]["blast_similarity"] = None
+        # Novelty screening — additive only, runs ONCE on the final
+        if os.environ.get("NOVELTY_SCREEN", "1") != "0":
+            try:
+                from .novelty_screen import screen
+                if r.sequence:
+                    novelty_screen = await loop.run_in_executor(executor, screen, r.sequence)
+                else:
+                    novelty_screen = None
+            except Exception:
+                novelty_screen = None
+            final["result"]["novelty_screen"] = novelty_screen
+        else:
+            final["result"]["novelty_screen"] = None
 
         yield {"data": json.dumps(final)}
 

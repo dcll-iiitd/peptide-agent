@@ -7,9 +7,9 @@ importing/calling it does not require NOVELTY_MODE to be set. Callers
 (agent.py, harness/graph.py) are responsible for branching on
 `novelty_mode_on()` before using these checks to affect selection.
 
-Phase 0 finding (novelty_filter.md): the PhD reviewed 10 generated
-candidates and found 4/10 contain contiguous chunks of the reference
-peptides. Causes identified while reading agent.py/sequence_editor.py:
+A review (novelty_filter.md) of 10 generated candidates found 4/10
+contain contiguous chunks of the reference peptides. Causes identified
+while reading agent.py/sequence_editor.py:
 `inject_reference_motif` splices literal reference fragments in,
 `build_edit_prompt`'s ngram-rescue branch asks the LLM to reuse a literal
 fragment, and (found independently, not in the original diagnosis)
@@ -140,7 +140,7 @@ def is_repetitive(seq: str) -> bool:
 
     Moved here from backend/agent.py (same algorithm, unchanged) so
     harness/graph.py's track_best_node can share one implementation instead
-    of duplicating it (novelty_filter.md Phase 2, item 3).
+    of duplicating it (see novelty_filter.md).
 
     Checks every repeat-unit length from 4 to len(seq)//2 at every starting
     position for the longest run of consecutive (tandem) repeats of that
@@ -169,7 +169,7 @@ def is_copy_like(
 ) -> bool:
     """Single copy-like/trivial-candidate guard used identically by
     backend/agent.py (legacy path) and harness/graph.py's track_best_node
-    (harness path) — novelty_filter.md Phase 2, item 3's "one is_copy_like(seq)
+    (harness path) — novelty_filter.md's "one is_copy_like(seq)
     used everywhere."
 
     True if `seq` is any of:
@@ -203,6 +203,25 @@ def is_copy_like(
     if refs and novelty_mode_on() and not is_novel(seq, refs, max_run=max_run):
         return True
 
+    # Rule: complete exact matches against Pool A should be rejected
+    # during generation. Checked independently of, and before, the 9-mer
+    # check below -- needed for peptides shorter than 9 aa, which have no
+    # 9-mer window at all. Deliberately whole-sequence equality only:
+    # containment (either direction, any length) is NOT rejected at
+    # generation time, only reported post-generation, by the screening
+    # module.
+    #
+    # No NOVELTY_ALLOW_UNCHECKED escape for this one -- it must fail
+    # closed with an explicit error status, with no opt-in-unchecked
+    # fallback (unlike shares_db_kmer's missing-index path below, which
+    # predates this and does have one).
+    if novelty_mode_on():
+        exact_hit, exact_status = is_exact_poolA_match(seq)
+        if exact_status != "ok":
+            return True
+        if exact_hit:
+            return True
+
     # novelty_corpus.md Step E: the 9-mer database check (AMPSphere + our
     # own dataset) applies wherever NOVELTY_MODE applies, independent of
     # whether a `refs` argument was given (it doesn't need one — it checks
@@ -234,7 +253,7 @@ def max_pairwise_identity(seq: str, kept: list[str]) -> float:
     reuses the same library/semantics as longest_shared_run above instead of
     adding a new alignment dependency (e.g. Biopython/Needleman-Wunsch) for
     what is a batch-diversity heuristic, not a publishable identity score.
-    Document this choice wherever this value is reported (Phase 3).
+    Document this choice wherever this value is reported.
     """
     if not seq or not kept:
         return 0.0
@@ -261,7 +280,7 @@ def build_reference_set(
 
     if preset:
         # Local import: backend.agent imports is_copy_like/novelty_break
-        # from this module (Phase 2), so a module-level import here would
+        # from this module, so a module-level import here would
         # be circular.
         from backend.agent import _PRESET_REF_POOLS
 
@@ -362,21 +381,40 @@ def novelty_break(sequence: str, refs: list[str], task: dict, max_run: int | Non
 # used by scripts/generate_novel_batch.py until Step H updates it), but
 # is_copy_like no longer calls it; shares_db_kmer is the real check now,
 # always applied whenever NOVELTY_MODE is on (no separate opt-in flag).
+#
+# Rule: generation-time checks use Pool A only -- Pool B, UniProt and
+# AMPSphere are used only after the final peptide is chosen. This used to
+# check the "dataset" index (Pool A + Pool B combined) and the AMPSphere
+# index; it now checks only the Pool A index below. Neither old index file
+# (data/novelty_corpus/index/dataset_9mer.npy or ampsphere_9mer.npy) is
+# edited or deleted -- the post-generation screening module still loads
+# ampsphere_9mer.npy from that same old directory, via the same
+# NOVELTY_DB_INDEX_DIR env var, independently of this module now.
 
 _DB_K_DEFAULT = 9
 _DB_AA_ORDER = "ACDEFGHIKLMNPQRSTVWY"  # must match scripts/build_novelty_index.py's AA_ORDER
 _DB_AA_CODE = {aa: i for i, aa in enumerate(_DB_AA_ORDER)}
 
-# Source order (PhD correction, 2026-11-27): dataset first, AMPSphere
-# second. shares_db_kmer logs only the first-matching source per the order
-# below, plus a separate bool for whether the other source also matches.
-_DB_SOURCES = ["dataset", "ampsphere"]
-_DB_INDEX_DIR_DEFAULT = "data/novelty_corpus/index"
+# Pool A only (see the note above) -- one source, so the "other source
+# also matched" logic further down degrades to always-False automatically.
+_DB_SOURCES = ["poolA"]
+# The one constant naming the index path -- overridable via
+# NOVELTY_POOLA_INDEX_PATH (a full file path, not a directory --
+# deliberately a different env var from NOVELTY_DB_INDEX_DIR, which still
+# means something else entirely to the post-generation screening module.
+_POOLA_INDEX_PATH_DEFAULT = "data/novelty_corpus/stage2b/index/poolA_9mer.npy"
+_POOLA_FASTA_DEFAULT = "data/novelty_corpus/stage2b/fasta/poolA.faa"
+
+# No longer read by _load_db_indexes() (Pool A only now), but
+# _first_accession_for_kmer's "ampsphere"/"dataset" branches below are
+# left in place rather than deleted (same "leave it, don't delete" stance
+# as is_novel_against_db elsewhere in this module) -- these two constants
+# must stay defined so those branches don't NameError if ever reached.
 _DB_AMPSPHERE_FASTA_DEFAULT = "data/novelty_corpus/fasta/ampsphere.faa"
 _DB_DATASET_JSONL_DEFAULT = "data/peptides_with_length.jsonl"
 
 _db_indexes: dict | None = None  # lazily loaded, cached; {} means "unavailable"
-_db_index_problems: list[str] | None = None  # T11: which file(s)/why, [] means both ok
+_db_index_problems: list[str] | None = None  # T11: which file(s)/why, [] means ok
 
 
 def _db_k() -> int:
@@ -425,33 +463,30 @@ def _load_db_indexes() -> dict:
         _db_indexes, _db_index_problems = {}, problems
         return _db_indexes
 
-    index_dir = os.environ.get("NOVELTY_DB_INDEX_DIR", _DB_INDEX_DIR_DEFAULT)
+    path = os.environ.get("NOVELTY_POOLA_INDEX_PATH", _POOLA_INDEX_PATH_DEFAULT)
     loaded = {}
-    for source in _DB_SOURCES:
-        path = os.path.join(index_dir, f"{source}_9mer.npy")
-        if not os.path.exists(path):
-            problems.append(path)
-            continue
+    if not os.path.exists(path):
+        problems.append(path)
+    else:
         try:
-            # mmap_mode="r": per novelty_corpus.md Step D, these arrays
-            # (up to ~20M int64 entries for AMPSphere) are meant to be
+            # mmap_mode="r": same reasoning as the old two-source load --
             # memory-mapped at query time, not loaded fully into RAM.
-            loaded[source] = np.load(path, mmap_mode="r")
+            loaded["poolA"] = np.load(path, mmap_mode="r")
         except Exception as exc:
             problems.append(f"{path} (load failed: {exc})")
-            continue
     _db_indexes = loaded
     _db_index_problems = problems
     return _db_indexes
 
 
 def db_index_problems() -> list[str]:
-    """T11: which required 9-mer index file(s) are missing or failed to
-    load, named by path (plus any load-exception text). Empty list means
-    both sources are genuinely available. This is the single source of
-    truth shares_db_kmer/is_copy_like/classify_rejection use to tell
-    "checked, no hit" apart from "couldn't check" -- T10 found the old
-    code silently returned the exact same shape for both."""
+    """T11: which 9-mer index
+    file is missing or failed to load, named by path (plus any load-
+    exception text). Empty list means the Pool A index is genuinely
+    available. This is the single source of truth shares_db_kmer/
+    is_copy_like/classify_rejection use to tell "checked, no hit" apart
+    from "couldn't check" -- T10 found the old code silently returned the
+    exact same shape for both."""
     _load_db_indexes()
     return list(_db_index_problems or [])
 
@@ -465,6 +500,28 @@ def _first_accession_for_kmer(source: str, kmer: str) -> str | None:
     gives for this)."""
     kmer = kmer.upper()
     try:
+        if source == "poolA":
+            path = os.environ.get("NOVELTY_POOLA_FASTA", _POOLA_FASTA_DEFAULT)
+            if not os.path.exists(path):
+                return None
+            header = None
+            seq_parts: list[str] = []
+            with open(path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.rstrip("\n")
+                    if not line:
+                        continue
+                    if line.startswith(">"):
+                        if header is not None and kmer in "".join(seq_parts).upper():
+                            return header
+                        header = line[1:].strip()
+                        seq_parts = []
+                    else:
+                        seq_parts.append(line)
+                if header is not None and kmer in "".join(seq_parts).upper():
+                    return header
+            return None
+
         if source == "ampsphere":
             path = os.environ.get("NOVELTY_AMPSPHERE_FASTA", _DB_AMPSPHERE_FASTA_DEFAULT)
             if not os.path.exists(path):
@@ -509,6 +566,78 @@ def _first_accession_for_kmer(source: str, kmer: str) -> str | None:
     return None
 
 
+# == Exact Pool A match (any length) =========================================
+# "Reject a generated peptide that is a complete exact match to a Pool A
+# peptide, any length." Loads the same poolA.faa fasta _first_accession_
+# for_kmer's "poolA" branch reads (NOVELTY_POOLA_FASTA override, same env
+# var) once into an in-memory set of whole uppercased sequences -- this is
+# a separate mechanism from shares_db_kmer's 9-mer index, needed because a
+# peptide shorter than k=9 has no 9-mer window to check at all.
+
+_poolA_exact_seqs: set[str] | None = None  # lazily loaded, cached; set() is a valid loaded-but-empty result
+_poolA_exact_problem: str | None = None  # None once loaded cleanly
+
+
+def _load_poolA_exact_set() -> tuple[set[str], str | None]:
+    global _poolA_exact_seqs, _poolA_exact_problem
+    if _poolA_exact_seqs is not None:
+        return _poolA_exact_seqs, _poolA_exact_problem
+
+    path = os.environ.get("NOVELTY_POOLA_FASTA", _POOLA_FASTA_DEFAULT)
+    if not os.path.exists(path):
+        _poolA_exact_seqs, _poolA_exact_problem = set(), path
+        return _poolA_exact_seqs, _poolA_exact_problem
+
+    try:
+        seqs: set[str] = set()
+        header = None
+        parts: list[str] = []
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.rstrip("\n")
+                if not line:
+                    continue
+                if line.startswith(">"):
+                    if header is not None:
+                        seqs.add("".join(parts).upper())
+                    header = line[1:].strip()
+                    parts = []
+                else:
+                    parts.append(line.strip())
+            if header is not None:
+                seqs.add("".join(parts).upper())
+        _poolA_exact_seqs, _poolA_exact_problem = seqs, None
+    except Exception as exc:
+        _poolA_exact_seqs, _poolA_exact_problem = set(), f"{path} (load failed: {exc})"
+
+    return _poolA_exact_seqs, _poolA_exact_problem
+
+
+def poolA_exact_problem() -> str | None:
+    """None if poolA.faa (NOVELTY_POOLA_FASTA override) loaded cleanly into
+    the in-memory exact-match set; otherwise names the missing/unreadable
+    file. Checked upfront by backend.agent.generate()/harness.graph.rag_node,
+    the same pattern db_index_problems() already gives the 9-mer index, so a
+    missing file stops the run once with a visible reason instead of
+    silently rejecting every candidate one at a time via is_copy_like."""
+    _, problem = _load_poolA_exact_set()
+    return problem
+
+
+def is_exact_poolA_match(seq: str) -> tuple[bool, str]:
+    """Whole-sequence, case-insensitive exact match against every Pool A
+    peptide, any length. Returns (hit, status): status is "ok" when the
+    set loaded (hit may be True or False), or "error:missing_index:<path>"
+    when poolA.faa is missing/unreadable -- same convention shares_db_kmer's
+    status uses. Never raises."""
+    if not seq:
+        return False, "ok"
+    seqs, problem = _load_poolA_exact_set()
+    if problem:
+        return False, f"error:missing_index:{problem}"
+    return seq.strip().upper() in seqs, "ok"
+
+
 def db_rejects(seq: str, source: str, k: int | None = None) -> bool:
     """Fast boolean-only check (no accession lookup) for one specific
     source -- used by Step F's calibration script to measure chance-
@@ -543,29 +672,30 @@ def db_rejects(seq: str, source: str, k: int | None = None) -> bool:
 def shares_db_kmer(
     seq: str, k: int | None = None
 ) -> tuple[bool, str | None, str | None, str | None, bool, str]:
-    """Checks `seq` against the two 9-mer database indexes built by
-    scripts/build_novelty_index.py (novelty_corpus.md Step D).
+    """Checks `seq` against the Pool A 9-mer database index built by
+    scripts/build_novelty_index.py / scripts/stage2b's prep scripts
+    (novelty_corpus.md Step D -- generation-time checks use Pool A only).
 
     Scans seq's k-mers in order (honoring the same uppercase + break-at-
-    non-standard-residue policy used to build the index); for the first
-    k-mer that hits either index, checks sources in order dataset-then-
-    AMPSphere and returns on the first hit.
+    non-standard-residue policy used to build the index), and returns on
+    the first one that hits the Pool A index.
 
     Returns (hit, source, accession, kmer, also_in_other_source, status):
-      - hit: whether any k-mer matched either source
-      - source: which source matched first ("dataset" or "ampsphere")
+      - hit: whether any k-mer matched the Pool A index
+      - source: "poolA" on a hit, else None
       - accession: the opaque accession/header string containing that
-        k-mer in `source` (second-pass lookup, only computed on a hit)
+        k-mer in Pool A (second-pass lookup, only computed on a hit)
       - kmer: the literal matched k-mer substring
-      - also_in_other_source: whether the SAME k-mer is also present in
-        the source that didn't win -- a plain bool, not a second accession
-        lookup (PhD correction, 2026-11-27: "log the first matching
-        source... and also record whether the other source matches too")
+      - also_in_other_source: always False now -- there is only one
+        source checked here (Pool B/UniProt/AMPSphere are checked only
+        post-generation, by the screening module, never here).
+        Kept in the return shape so existing callers unpacking all six
+        values don't need to change.
       - status: "ok" when a real check ran (hit may be True or False, and
         seq-too-short-to-check-at-all also reports "ok" -- there is
         nothing wrong with the index in that case, just nothing to check),
-        or "error:missing_index:<path(s)>" when one or both 9-mer index
-        files are missing or failed to load.
+        or "error:missing_index:<path>" when the Pool A 9-mer index file
+        is missing or failed to load.
 
     T11 (.claude/next_tasks.md, 13 Dec 2026): previously returned the
     exact same (False, None, None, None, False) shape whether the check

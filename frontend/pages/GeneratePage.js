@@ -1,6 +1,6 @@
-/* ── Generate workflow (Phase 8a extraction) ──────────────────────────────
-   Logic below is moved verbatim from the old monolithic app.js (Phases
-   3-7) — only reorganized into imports/exports and a few state renames.
+/* ── Generate workflow ─────────────────────────────────────────────────────
+   Logic below is moved verbatim from the old monolithic app.js — only
+   reorganized into imports/exports and a few state renames.
    Uses window.navigateTo / window.renderExperimentsList rather than
    static imports of app.js to avoid a circular module dependency (app.js
    imports initGeneratePage() from this file for startup wiring). Both
@@ -277,7 +277,7 @@ function parseNaturalLanguage(text) {
   return spec;
 }
 
-/* ── Client-side input validation (Phase 7) ───────────────────────────────
+/* ── Client-side input validation ─────────────────────────────────────────
    Mirrors harness/guardrails.py's input_guardrail() rules exactly, so a
    malformed spec shows the specific violation message immediately rather
    than round-tripping to the backend — which currently has no way to
@@ -473,7 +473,7 @@ async function runSlashCommand(text) {
   }
 }
 
-/* ── Result normalization (Phase 5) ───────────────────────────────────────
+/* ── Result normalization ──────────────────────────────────────────────────
    Legacy and harness final events have genuinely different shapes
    (.claude/plan/AUDIT.md Q17-19, Decisions 2/7/8/9) — legacy nests
    secondary_structure/blast_similarity dicts and names the PDB field
@@ -552,8 +552,8 @@ function normalizeResult(result) {
 
     novelty_score: blast ? blast.similarity_score : result.novelty_score,
     novelty_label: blast ? blast.novelty_label : result.novelty_label,
-    // Phase 8c (frontend_phase8c_novelty.md) — harness/graph.py's
-    // post_hoc_node now calls novelty_tool for real; novelty_source is
+    // harness/graph.py's post_hoc_node now calls novelty_tool for real;
+    // novelty_source is
     // "blast" or "faiss_fallback" from its new "source" field
     // (harness/novelty.py). Legacy has no FAISS fallback at all, so its
     // only source is "blast" when blast_available, else null.
@@ -561,15 +561,19 @@ function normalizeResult(result) {
     novelty_is_legacy: !!blast,
     novelty_interp: blast ? blast.interpretation : null,
     novelty_available: blast ? !!blast.blast_available : (result.novelty_score != null),
-    // Legacy's blast_similarity has no closest_match field at all (spec:
-    // "show 'Not available'") — only the harness path can ever have one.
-    closest_match: blast ? null : (result.closest_match || null),
+    // Rule: display the closest match on both pages for consistency --
+    // backend/server.py now sends closest_match_sequence on the legacy
+    // route too (it used
+    // to have no closest_match field at all, hence the old hardcoded
+    // null here). Same shape NoveltyCard.js already expects: the
+    // sequence text, not the id.
+    closest_match: blast ? (blast.closest_match_sequence || null) : (result.closest_match || null),
 
     activity: (currentSpec && currentSpec.activity) || '',
   };
 }
 
-/* ── Best candidate hero card + result tabs (Phase 5) ─────────────────────── */
+/* ── Best candidate hero card + result tabs ───────────────────────────────── */
 function showBestCandidate(result) {
   const r = normalizeResult(result);
   currentResult = r;
@@ -608,9 +612,9 @@ function compareCandidate() {
   window.navigateTo('compare', seq ? { candidateA: seq } : undefined);
 }
 
-// Phase 8i (frontend_phase8i_actions.md) — pre-populates activity/length/
-// charge/hydro and deliberately does NOT auto-start generation ("let
-// researcher confirm"). The doc's "optionally pre-populate reference with
+// Pre-populates activity/length/charge/hydro and deliberately does NOT
+// auto-start generation ("let researcher confirm").
+// frontend_phase8i_actions.md's "optionally pre-populate reference with
 // current sequence" is intentionally skipped: there is no reference
 // input anywhere in the Advanced panel today, and backend/server.py's
 // _harness_task_overrides() already documents why one wouldn't do
@@ -726,7 +730,7 @@ function exportFasta() {
   URL.revokeObjectURL(url);
 }
 
-/* ── Export dropdown (Phase 8i) ────────────────────────────────────────────── */
+/* ── Export dropdown ───────────────────────────────────────────────────────── */
 function toggleExportMenu(event) {
   event.stopPropagation();
   toggleDropdown('exportMenuDropdown', '.export-menu-wrap');

@@ -1,6 +1,6 @@
 """
-Tests for backend/novelty.py (Phase 1) and the NOVELTY_MODE wiring it feeds
-(Phase 2). Run with: python -m pytest tests/test_novelty.py -v
+Tests for backend/novelty.py and the NOVELTY_MODE wiring it feeds.
+Run with: python -m pytest tests/test_novelty.py -v
 
 All of these are pure/offline — no live LLM gateway call required.
 """
@@ -16,11 +16,13 @@ from backend.novelty import (
     build_reference_set,
     db_rejects,
     is_copy_like,
+    is_exact_poolA_match,
     is_novel,
     is_repetitive,
     longest_shared_run,
     max_pairwise_identity,
     novelty_break,
+    poolA_exact_problem,
     shared_run_against,
     shares_db_kmer,
 )
@@ -46,8 +48,8 @@ def _clean_novelty_env():
 
 
 # _AMP_REFS entries are (sequence, charge, hydro_offset) tuples — the
-# must-fail/must-pass sequences below were calibrated (novelty_filter.md
-# Phase 0) against the sequences in this pool specifically.
+# must-fail/must-pass sequences below were calibrated (see
+# novelty_filter.md) against the sequences in this pool specifically.
 def _amp_ref_sequences() -> list[str]:
     from backend.agent import _AMP_REFS
 
@@ -70,7 +72,7 @@ MUST_PASS = [
     "LCYSTAKSYGSCTVMGINHR",
 ]
 
-# Phase 0 finding: the pre-NOVELTY_MODE AMP_PAD literal in sequence_editor.py
+# Finding: the pre-NOVELTY_MODE AMP_PAD literal in sequence_editor.py
 # contains a literal fragment of _AMP_REFS ('AFVGEIMNS') and must itself
 # fail the novelty check at the default max_run.
 AMP_PAD = 'GAFVGEIMNSKLLKAFVG'
@@ -240,7 +242,7 @@ class TestIsCopyLike:
     def test_refs_param_is_noop_when_novelty_mode_off(self):
         """A sequence sharing a long run with `refs` must NOT be treated as
         copy-like unless NOVELTY_MODE is actually on — refs being passed is
-        not itself sufficient. This is the exact invariant Phase 2 relies on
+        not itself sufficient. This is the exact invariant relied on
         for 'NOVELTY_MODE off leaves behavior unchanged': every call site
         (agent.py, graph.py) always computes and passes refs/novelty_refs
         when it has them, so the gating has to live inside is_copy_like."""
@@ -299,10 +301,12 @@ class TestHarnessTrackBestNode:
 
 
 # == Step I (novelty_corpus.md): 9-mer database check tests =================
-# Requires the real indexes built by Step C/D (data/novelty_corpus/fasta/
-# ampsphere.faa, data/novelty_corpus/index/*.npy) -- skipped if absent so
-# the rest of the suite still runs on a checkout that hasn't run those
-# scripts yet.
+# Rule: shares_db_kmer now checks Pool A only -- not the old "dataset"
+# (Pool A + Pool B) index, not AMPSphere. AMPSPHERE_FASTA/DB_INDEX_DIR/
+# requires_db_corpus (the old two-source corpus) are kept below only
+# because TestKmerPackUnpackRoundTrip still uses that skip marker for
+# scripts/build_novelty_index.py's packing helpers, which aren't
+# source-specific.
 
 AMPSPHERE_FASTA = "data/novelty_corpus/fasta/ampsphere.faa"
 DB_INDEX_DIR = "data/novelty_corpus/index"
@@ -314,33 +318,109 @@ requires_db_corpus = pytest.mark.skipif(
     not _db_corpus_available, reason="novelty corpus/index not built (run Step C/D scripts first)"
 )
 
+POOLA_FASTA = "data/novelty_corpus/stage2b/fasta/poolA.faa"
+POOLA_INDEX_PATH = "data/novelty_corpus/stage2b/index/poolA_9mer.npy"
+POOLB_INDEX_PATH = "data/novelty_corpus/stage2b/index/poolB_9mer.npy"
 
-def _read_first_ampsphere_record() -> tuple[str, str]:
-    with open(AMPSPHERE_FASTA, "r", encoding="utf-8") as f:
-        header = f.readline().strip()
-        seq = f.readline().strip()
-    return header, seq
+_poolA_corpus_available = os.path.exists(POOLA_FASTA) and os.path.exists(POOLA_INDEX_PATH)
+requires_poolA_corpus = pytest.mark.skipif(
+    not _poolA_corpus_available, reason="Stage 2B Pool A corpus/index not built"
+)
 
 
-@requires_db_corpus
+def _read_first_poolA_record(min_len: int = 9) -> tuple[str, str]:
+    """First Pool A record at least min_len aa -- real Pool A entries are
+    frequently shorter than 9 aa (e.g. the very first record, "YLGYLE",
+    is 6 aa), so seq[:9] on an arbitrary record can silently return fewer
+    than 9 characters instead of a real 9-mer."""
+    with open(POOLA_FASTA, "r", encoding="utf-8") as f:
+        header = None
+        for line in f:
+            line = line.rstrip("\n")
+            if line.startswith(">"):
+                header = line[1:].strip()
+                continue
+            if header is not None and len(line.strip()) >= min_len:
+                return header, line.strip()
+    raise AssertionError(f"no Pool A record >= {min_len} aa found in {POOLA_FASTA}")
+
+
+def _read_poolA_record_of_length(n: int) -> tuple[str, str]:
+    """First Pool A record of EXACTLY n aa -- test cases are stated as
+    "6, 7, 8 aa", which needs an exact length, not a floor."""
+    with open(POOLA_FASTA, "r", encoding="utf-8") as f:
+        header = None
+        for line in f:
+            line = line.rstrip("\n")
+            if line.startswith(">"):
+                header = line[1:].strip()
+                continue
+            if header is not None and len(line.strip()) == n:
+                return header, line.strip()
+    raise AssertionError(f"no Pool A record of exactly {n} aa found in {POOLA_FASTA}")
+
+
+POOLB_CSV = "data/stage2/pool_B.csv"
+_poolB_csv_available = os.path.exists(POOLB_CSV)
+requires_poolB_csv = pytest.mark.skipif(
+    not _poolB_csv_available, reason="data/stage2/pool_B.csv not present"
+)
+
+
+def _read_poolB_record_of_length(n: int) -> str:
+    """First Pool B sequence of EXACTLY n aa, from the Stage 2 split CSV
+    (there is no standalone poolB.faa fasta the way poolA.faa exists)."""
+    import csv as _csv
+
+    with open(POOLB_CSV, "r", encoding="utf-8", newline="") as f:
+        for row in _csv.DictReader(f):
+            if int(row["length"]) == n:
+                return row["sequence"].strip().upper()
+    raise AssertionError(f"no Pool B record of exactly {n} aa found in {POOLB_CSV}")
+
+
+def _find_nondegenerate_kmer_only_in(arr_path: str, exclude_packed: set, limit: int = 300_000, max_repeat: int = 3):
+    """Scans arr_path's sorted packed-kmer array for one whose value is
+    not in exclude_packed and isn't a low-complexity run -- padding a
+    highly repetitive kmer (e.g. all-A) for a candidate sequence can
+    accidentally create an unrelated matching window at the padding/kmer
+    boundary, a real failure mode hit while writing this test. Returns
+    the unpacked kmer string, or None if nothing suitable was found."""
+    import numpy as np
+    from collections import Counter
+
+    from scripts.build_novelty_index import unpack_kmer
+
+    arr = np.load(arr_path, mmap_mode="r")
+    for v in arr[:limit].tolist():
+        if v in exclude_packed:
+            continue
+        kmer = unpack_kmer(int(v))
+        if max(Counter(kmer).values()) <= max_repeat:
+            return kmer
+    return None
+
+
+@requires_poolA_corpus
 class TestSharesDbKmer:
-    def test_real_9mer_rejected_with_right_source(self):
-        header, seq = _read_first_ampsphere_record()
-        real_kmer = seq[:9]  # 'KKVKSIFKK' from the real first record
-        candidate = "AAAA" + real_kmer + "AAAA"
+    def test_real_poolA_9mer_rejected_with_right_source(self):
+        header, seq = _read_first_poolA_record()
+        real_kmer = seq[:9]
+        candidate = "QWERTY" + real_kmer + "QWERTY"
 
-        hit, source, accession, kmer, _other, status = shares_db_kmer(candidate)
+        hit, source, accession, kmer, other_hit, status = shares_db_kmer(candidate)
         assert hit is True
-        assert source == "ampsphere"
+        assert source == "poolA"
         assert accession == header
         assert kmer == real_kmer
+        assert other_hit is False  # only one source is ever checked here now
         assert status == "ok"
 
     def test_one_residue_changed_inside_kmer_passes(self):
-        _header, seq = _read_first_ampsphere_record()
+        _header, seq = _read_first_poolA_record()
         real_kmer = seq[:9]
         mutated = real_kmer[:4] + ("Q" if real_kmer[4] != "Q" else "N") + real_kmer[5:]
-        candidate = "AAAA" + mutated + "AAAA"
+        candidate = "QWERTY" + mutated + "QWERTY"
 
         hit, *_ = shares_db_kmer(candidate)
         assert hit is False
@@ -348,39 +428,176 @@ class TestSharesDbKmer:
     def test_8mer_plant_passes(self):
         """An 8-residue match flanked so no full 9-residue window matches
         must NOT be rejected at the default k=9."""
-        _header, seq = _read_first_ampsphere_record()
+        _header, seq = _read_first_poolA_record()
         real_8mer = seq[:8]
-        # Flank with a residue that breaks the 9th position on both sides.
-        candidate = "AAA" + real_8mer + "AAA"
+        candidate = "QWE" + real_8mer + "QWE"
 
         hit, *_ = shares_db_kmer(candidate, k=9)
         assert hit is False
 
-    def test_dataset_checked_before_ampsphere_for_same_kmer(self):
-        """Source order is dataset-first (PhD correction) -- a k-mer that
-        exists in both sources must log 'dataset' as the match, with
-        also_in_other_source=True."""
-        # Walk AMPSphere's own 9-mers until we find one that's also in the
-        # dataset (the Step D coverage check found ~18.5K such overlaps) --
-        # deterministic given the fixed index files, no live generation.
+    def test_poolB_only_9mer_is_not_rejected(self):
+        """Pool B is checked only post-generation (backend/
+        novelty_screen.py), never here."""
         import numpy as np
 
-        ds_arr = np.load(os.path.join(DB_INDEX_DIR, "dataset_9mer.npy"), mmap_mode="r")
-        amp_arr = np.load(os.path.join(DB_INDEX_DIR, "ampsphere_9mer.npy"), mmap_mode="r")
-        ds_set = set(ds_arr[: min(len(ds_arr), 200_000)].tolist())
-        shared_packed = next((v for v in amp_arr[:200_000].tolist() if v in ds_set), None)
-        if shared_packed is None:
-            pytest.skip("no shared 9-mer found in the first 200K entries of each index")
+        poolA_set = set(np.load(POOLA_INDEX_PATH, mmap_mode="r")[:].tolist())
+        kmer = _find_nondegenerate_kmer_only_in(POOLB_INDEX_PATH, poolA_set)
+        if kmer is None:
+            pytest.skip("no Pool-B-only, non-degenerate 9-mer found in the sampled range")
 
-        from scripts.build_novelty_index import unpack_kmer
-
-        kmer = unpack_kmer(int(shared_packed))
-        hit, source, _accession, found_kmer, other_hit, status = shares_db_kmer("AAAA" + kmer + "AAAA")
-        assert hit is True
-        assert source == "dataset"
-        assert found_kmer == kmer
-        assert other_hit is True
+        hit, source, accession, found_kmer, other_hit, status = shares_db_kmer("QWERTY" + kmer + "QWERTY")
+        assert hit is False
+        assert source is None and accession is None and found_kmer is None
+        assert other_hit is False
         assert status == "ok"
+
+    @requires_db_corpus
+    def test_ampsphere_only_9mer_is_not_rejected(self):
+        """AMPSphere is checked only post-generation, never here."""
+        import numpy as np
+
+        poolA_set = set(np.load(POOLA_INDEX_PATH, mmap_mode="r")[:].tolist())
+        kmer = _find_nondegenerate_kmer_only_in(
+            os.path.join(DB_INDEX_DIR, "ampsphere_9mer.npy"), poolA_set
+        )
+        if kmer is None:
+            pytest.skip("no AMPSphere-only, non-degenerate 9-mer found in the sampled range")
+
+        hit, source, accession, found_kmer, other_hit, status = shares_db_kmer("QWERTY" + kmer + "QWERTY")
+        assert hit is False
+        assert source is None and accession is None and found_kmer is None
+        assert other_hit is False
+        assert status == "ok"
+
+
+# == Exact Pool A match, any length ==========================================
+
+class TestExactPoolAMatch:
+    @pytest.fixture(autouse=True)
+    def _reset_poolA_exact_cache(self, monkeypatch):
+        """_load_poolA_exact_set() caches at module level after the first
+        call -- without resetting between tests, whichever test runs first
+        (real path or a monkeypatched missing one) would freeze the result
+        for every test after it in the same process."""
+        import backend.novelty as _novelty_mod
+
+        monkeypatch.setattr(_novelty_mod, "_poolA_exact_seqs", None)
+        monkeypatch.setattr(_novelty_mod, "_poolA_exact_problem", None)
+
+    def test_empty_seq_is_not_a_match(self):
+        hit, status = is_exact_poolA_match("")
+        assert hit is False
+        assert status == "ok"
+
+    @requires_poolA_corpus
+    def test_missing_fasta_fails_closed(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("NOVELTY_POOLA_FASTA", str(tmp_path / "missing_poolA.faa"))
+
+        hit, status = is_exact_poolA_match("KLLKLLKLLK")
+
+        assert hit is False
+        assert status.startswith("error:missing_index:")
+        assert "missing_poolA.faa" in status
+        assert poolA_exact_problem() is not None
+        assert "missing_poolA.faa" in poolA_exact_problem()
+
+    @requires_poolA_corpus
+    def test_real_poolA_record_is_an_exact_match(self):
+        _header, seq = _read_poolA_record_of_length(6)
+
+        hit, status = is_exact_poolA_match(seq)
+
+        assert hit is True
+        assert status == "ok"
+
+    @requires_poolA_corpus
+    def test_padded_poolA_fragment_is_not_an_exact_match(self):
+        """Containment is a different question from exact match -- a
+        candidate that merely contains a real Pool A sequence as a
+        substring must not be flagged by this whole-string check."""
+        _header, seq = _read_poolA_record_of_length(6)
+
+        hit, status = is_exact_poolA_match("QWERTY" + seq + "QWERTY")
+
+        assert hit is False
+        assert status == "ok"
+
+    def test_mode_off_unaffected_by_missing_poolA_fasta(self, monkeypatch, tmp_path):
+        """'NOVELTY_MODE off leaves behavior identical to today' applies to
+        this check too -- is_copy_like must not even look at poolA.faa
+        when novelty_mode_on() is False, so a genuinely missing file has
+        zero effect on a normal (mode-off) run."""
+        monkeypatch.setenv("NOVELTY_POOLA_FASTA", str(tmp_path / "missing_poolA.faa"))
+        assert "NOVELTY_MODE" not in os.environ
+
+        assert is_copy_like("KSGKANLLYCNQFGGLLVSWNQTVNLCAVP") is False
+
+
+@requires_poolA_corpus
+class TestGenerationTimeExactPoolAMatchRejection:
+    """Rule: complete exact matches against Pool A should be rejected
+    during generation. Needed independently of shares_db_kmer's 9-mer
+    check for peptides shorter than 9 aa, which have no 9-mer window at
+    all."""
+
+    @pytest.fixture(autouse=True)
+    def _reset_poolA_exact_cache(self, monkeypatch):
+        import backend.novelty as _novelty_mod
+
+        monkeypatch.setattr(_novelty_mod, "_poolA_exact_seqs", None)
+        monkeypatch.setattr(_novelty_mod, "_poolA_exact_problem", None)
+
+    @pytest.mark.parametrize("length", [6, 7, 8])
+    def test_exact_poolA_copy_rejected(self, monkeypatch, length):
+        monkeypatch.setenv("NOVELTY_MODE", "1")
+        _header, seq = _read_poolA_record_of_length(length)
+
+        assert is_copy_like(seq) is True
+
+    def test_short_fragment_inside_poolA_peptide_is_not_rejected(self, monkeypatch):
+        """'Do NOT reject on containment (short or long) at this stage' --
+        only a complete exact match is rejected, not a candidate that
+        merely contains a real Pool A peptide as a substring."""
+        monkeypatch.setenv("NOVELTY_MODE", "1")
+        _header, seq = _read_poolA_record_of_length(6)
+        candidate = "QWERTY" + seq + "QWERTY"
+
+        assert is_copy_like(candidate) is False
+
+    @requires_poolB_csv
+    def test_poolB_only_peptide_is_not_rejected(self, monkeypatch):
+        """The same peptide found only in Pool B must not be rejected --
+        Pool B is reported post-generation only, never checked here."""
+        monkeypatch.setenv("NOVELTY_MODE", "1")
+        seq = _read_poolB_record_of_length(6)
+        # Confirm this specific sequence is genuinely Pool-B-only before
+        # trusting the negative result below.
+        assert is_exact_poolA_match(seq)[0] is False
+
+        assert is_copy_like(seq) is False
+
+    def test_missing_poolA_fasta_fails_closed_through_is_copy_like(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("NOVELTY_MODE", "1")
+        monkeypatch.setenv("NOVELTY_POOLA_FASTA", str(tmp_path / "missing_poolA.faa"))
+
+        # An ordinary, non-copy, non-repetitive sequence -- would be "not
+        # copy-like" (False) if the exact-match file were present and clean.
+        assert is_copy_like("KSGKANLLYCNQFGGLLVSWNQTVNLCAVP") is True
+
+    def test_exact_match_rejects_even_when_9mer_index_present(self, monkeypatch):
+        """The exact-match check and the 9-mer check are independent --
+        a 6 aa exact copy has no 9-mer window at all (seq too short for
+        k=9), so only the exact-match check can catch it. Proves this
+        works even when the 9-mer index itself is genuinely fine."""
+        monkeypatch.setenv("NOVELTY_MODE", "1")
+        monkeypatch.setenv("NOVELTY_POOLA_INDEX_PATH", POOLA_INDEX_PATH)
+        _header, seq = _read_poolA_record_of_length(6)
+
+        hit, _source, _accession, _kmer, _other, status = shares_db_kmer(seq)
+        assert status == "ok"
+        assert hit is False  # too short for k=9, the 9-mer check alone sees nothing
+
+        assert is_copy_like(seq) is True  # the exact-match check still catches it
 
 
 @requires_db_corpus
@@ -413,17 +630,17 @@ class TestKmerPackUnpackRoundTrip:
         assert hit in (True, False)  # just must not raise
 
 
-@requires_db_corpus
+@requires_poolA_corpus
 class TestDbRejectsHelper:
     def test_matches_shares_db_kmer_boolean(self):
-        _header, seq = _read_first_ampsphere_record()
+        _header, seq = _read_first_poolA_record()
         real_kmer = seq[:9]
-        candidate = "AAAA" + real_kmer + "AAAA"
+        candidate = "QWERTY" + real_kmer + "QWERTY"
         hit, source, *_ = shares_db_kmer(candidate)
         assert db_rejects(candidate, source) is True
 
     def test_negative_case(self):
-        assert db_rejects("QQQQQQQQQQQQ", "ampsphere", k=9) in (True, False)  # must not raise
+        assert db_rejects("QQQQQQQQQQQQ", "poolA", k=9) in (True, False)  # must not raise
 
 
 class TestNoveltyFailsClosed:
@@ -439,41 +656,23 @@ class TestNoveltyFailsClosed:
         monkeypatch.setattr(_novelty_mod, "_db_index_problems", None)
         monkeypatch.setattr(_novelty_mod, "_warned_unchecked_override", False)
 
-    def test_both_indexes_missing_reports_error_status(self, monkeypatch, tmp_path):
-        monkeypatch.setenv("NOVELTY_DB_INDEX_DIR", str(tmp_path))  # empty dir
+    def test_poolA_index_missing_reports_error_status(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("NOVELTY_POOLA_INDEX_PATH", str(tmp_path / "poolA_9mer.npy"))  # doesn't exist
         hit, source, accession, kmer, other_hit, status = shares_db_kmer("AAAAKKVKSIFKKAAAA")
         assert hit is False
         assert source is None and accession is None and kmer is None and other_hit is False
         assert status.startswith("error:missing_index:")
-        assert "dataset_9mer.npy" in status
-        assert "ampsphere_9mer.npy" in status
+        assert "poolA_9mer.npy" in status
 
-    def test_one_index_missing_still_reports_error(self, monkeypatch, tmp_path):
-        """T11 says 'if an index is missing' (singular) -- one present,
-        one missing must still fail closed, not pass just because the
-        other source happens to be available."""
-        if not os.path.exists(os.path.join(DB_INDEX_DIR, "dataset_9mer.npy")):
-            pytest.skip("novelty corpus/index not built")
-        import shutil
-
-        shutil.copy(
-            os.path.join(DB_INDEX_DIR, "dataset_9mer.npy"), tmp_path / "dataset_9mer.npy"
-        )
-        monkeypatch.setenv("NOVELTY_DB_INDEX_DIR", str(tmp_path))
-        _hit, *_rest, status = shares_db_kmer("AAAAKKVKSIFKKAAAA")
-        assert status.startswith("error:missing_index:")
-        assert "ampsphere_9mer.npy" in status
-        assert "dataset_9mer.npy" not in status  # dataset IS present -- not a problem
-
-    @requires_db_corpus
-    def test_both_indexes_present_reports_ok(self, monkeypatch):
-        monkeypatch.setenv("NOVELTY_DB_INDEX_DIR", DB_INDEX_DIR)
+    @requires_poolA_corpus
+    def test_poolA_index_present_reports_ok(self, monkeypatch):
+        monkeypatch.setenv("NOVELTY_POOLA_INDEX_PATH", POOLA_INDEX_PATH)
         _hit, *_rest, status = shares_db_kmer("AAAAKKVKSIFKKAAAA")
         assert status == "ok"
 
     def test_is_copy_like_fails_closed_when_index_missing(self, monkeypatch, tmp_path):
         monkeypatch.setenv("NOVELTY_MODE", "1")
-        monkeypatch.setenv("NOVELTY_DB_INDEX_DIR", str(tmp_path))
+        monkeypatch.setenv("NOVELTY_POOLA_INDEX_PATH", str(tmp_path / "poolA_9mer.npy"))
         # An ordinary, non-copy, non-repetitive sequence -- would be
         # "not copy-like" (False) if the index were present and clean
         # (see test_genuine_sequence_is_not_copy_like above).
@@ -484,13 +683,13 @@ class TestNoveltyFailsClosed:
         separate, pre-existing contract (test_refs_param_is_noop_when_
         novelty_mode_off) that T11 does not touch -- the fail-closed fix
         only changes what happens when novelty_mode_on() is True."""
-        monkeypatch.setenv("NOVELTY_DB_INDEX_DIR", str(tmp_path))
+        monkeypatch.setenv("NOVELTY_POOLA_INDEX_PATH", str(tmp_path / "poolA_9mer.npy"))
         assert "NOVELTY_MODE" not in os.environ
         assert is_copy_like("KSGKANLLYCNQFGGLLVSWNQTVNLCAVP") is False
 
     def test_override_marks_unchecked_not_accepted(self, monkeypatch, tmp_path, capsys):
         monkeypatch.setenv("NOVELTY_MODE", "1")
-        monkeypatch.setenv("NOVELTY_DB_INDEX_DIR", str(tmp_path))
+        monkeypatch.setenv("NOVELTY_POOLA_INDEX_PATH", str(tmp_path / "poolA_9mer.npy"))
         monkeypatch.setenv("NOVELTY_ALLOW_UNCHECKED", "1")
         # Still excluded (True = copy-like/excluded) -- "unchecked" must
         # never be treated as "accepted", override or not.
@@ -498,6 +697,22 @@ class TestNoveltyFailsClosed:
         captured = capsys.readouterr()
         assert "WARNING" in captured.out
         assert "UNCHECKED" in captured.out
+
+    def test_run_of_6_rejection_independent_of_9mer_index_availability(self, monkeypatch, tmp_path):
+        """Audit finding: the local run-of-6 check (refs-based,
+        NOVELTY_MAX_RUN) and the Pool A 9-mer check are two independent
+        mechanisms inside is_copy_like -- a refs match rejects on its own
+        (before the 9-mer check is even reached), so it must still fire
+        correctly even when the Pool A index is entirely missing. Proves
+        the 9-mer swap left the 6-mer/run-of-6 rule itself untouched, per
+        the explicit "do not change the 6-mer rule" instruction."""
+        monkeypatch.setenv("NOVELTY_MODE", "1")
+        monkeypatch.setenv("NOVELTY_POOLA_INDEX_PATH", str(tmp_path / "poolA_9mer.npy"))
+
+        ref = "ACDEFGHIKLMNPQRSTVWYQ"
+        seq_sharing_a_run = "GG" + ref[2:10] + "GG"  # shares an 8-residue run with ref
+
+        assert is_copy_like(seq_sharing_a_run, refs=[ref], max_run=6) is True
 
 
 class TestClassifyRejectionFailsClosed:
@@ -530,19 +745,19 @@ class TestClassifyRejectionFailsClosed:
         from scripts.generate_novel_batch import classify_rejection
 
         monkeypatch.setenv("NOVELTY_MODE", "1")
-        monkeypatch.setenv("NOVELTY_DB_INDEX_DIR", str(tmp_path))
+        monkeypatch.setenv("NOVELTY_POOLA_INDEX_PATH", str(tmp_path / "poolA_9mer.npy"))
         seq = self._novel_amp_sequence()
         ok, category, detail = classify_rejection(seq, "", [], [], [], False)
         assert ok is False
         assert category == "novelty_index_error"
         assert "missing_index" in detail
 
-    @requires_db_corpus
-    def test_both_indexes_present_can_accept(self, monkeypatch):
+    @requires_poolA_corpus
+    def test_poolA_index_present_can_accept(self, monkeypatch):
         from scripts.generate_novel_batch import classify_rejection
 
         monkeypatch.setenv("NOVELTY_MODE", "1")
-        monkeypatch.setenv("NOVELTY_DB_INDEX_DIR", DB_INDEX_DIR)
+        monkeypatch.setenv("NOVELTY_POOLA_INDEX_PATH", POOLA_INDEX_PATH)
         seq = self._novel_amp_sequence()
         ok, category, _detail = classify_rejection(seq, "", [], [], [], False)
         assert ok is True
@@ -552,7 +767,7 @@ class TestClassifyRejectionFailsClosed:
         from scripts.generate_novel_batch import classify_rejection
 
         monkeypatch.setenv("NOVELTY_MODE", "1")
-        monkeypatch.setenv("NOVELTY_DB_INDEX_DIR", str(tmp_path))
+        monkeypatch.setenv("NOVELTY_POOLA_INDEX_PATH", str(tmp_path / "poolA_9mer.npy"))
         monkeypatch.setenv("NOVELTY_ALLOW_UNCHECKED", "1")
         seq = self._novel_amp_sequence()
         ok, category, _detail = classify_rejection(seq, "", [], [], [], False)
@@ -593,6 +808,37 @@ class TestAgentStopsAtStartWhenIndexMissing:
         assert len(calls) == 1
         assert "novelty index unavailable" in calls[0].issues[0]
 
+    def test_missing_exact_match_corpus_stops_before_any_llm_call(self, monkeypatch):
+        """The separate exact-Pool-A-match
+        corpus has its own upfront stop, independent of db_index_problems
+        (the 9-mer index can be perfectly fine while poolA.faa itself is
+        missing)."""
+        import backend.agent as agent_mod
+
+        monkeypatch.setattr(agent_mod, "novelty_mode_on", lambda: True)
+        monkeypatch.setattr(agent_mod, "db_index_problems", lambda: [])
+        monkeypatch.setattr(
+            agent_mod, "poolA_exact_problem",
+            lambda: "data/novelty_corpus/stage2b/fasta/poolA.faa",
+        )
+        monkeypatch.setattr(
+            agent_mod.models, "generate",
+            lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not call the gateway")),
+        )
+
+        agent = agent_mod.PepForgeAgent(threshold=0.3, max_retries=3)
+        calls = []
+        result = agent.generate(
+            {"length": 20, "length_min": 16, "length_max": 25, "charge_min": 2,
+             "charge_max": 5, "hydro_min": 30, "hydro_max": 50, "activities": ["anti-bacterial"]},
+            on_attempt=calls.append,
+        )
+
+        assert result.sequence == ""
+        assert result.iterations == 0
+        assert "novelty exact-match corpus unavailable" in result.error
+        assert "poolA.faa" in result.error
+
     def test_mode_off_proceeds_past_the_check(self, monkeypatch):
         """Not exercising the full loop (that needs a gateway) -- agent.py
         already wraps the real models.generate() call in its own broad
@@ -615,11 +861,34 @@ class TestAgentStopsAtStartWhenIndexMissing:
             agent.generate({"length": 20, "length_min": 16, "length_max": 25,
                              "charge_min": 2, "charge_max": 5, "hydro_min": 30, "hydro_max": 50})
 
+    def test_mode_off_proceeds_even_with_real_missing_exact_match_file(self, monkeypatch, tmp_path):
+        """Same guarantee as test_mode_off_proceeds_past_the_check, but
+        without mocking novelty_mode_on itself -- NOVELTY_MODE is
+        genuinely left unset (the module's autouse _clean_novelty_env
+        fixture guarantees this) and NOVELTY_POOLA_FASTA points at a
+        real, nonexistent file. The run must still proceed past the
+        upfront check entirely untouched -- the exact-match
+        gate must not even be consulted when novelty mode is off."""
+        import backend.agent as agent_mod
+
+        assert "NOVELTY_MODE" not in os.environ
+        monkeypatch.setenv("NOVELTY_POOLA_FASTA", str(tmp_path / "missing_poolA.faa"))
+        monkeypatch.setattr(
+            agent_mod, "_resolve_charge",
+            lambda *a, **k: (_ for _ in ()).throw(RuntimeError("reached _resolve_charge -- check did not short-circuit, as expected when mode is off")),
+        )
+
+        agent = agent_mod.PepForgeAgent(threshold=0.3, max_retries=3)
+        with pytest.raises(RuntimeError, match="reached _resolve_charge"):
+            agent.generate({"length": 20, "length_min": 16, "length_max": 25,
+                             "charge_min": 2, "charge_max": 5, "hydro_min": 30, "hydro_max": 50})
+
     def test_both_present_proceeds_past_the_check(self, monkeypatch):
         import backend.agent as agent_mod
 
         monkeypatch.setattr(agent_mod, "novelty_mode_on", lambda: True)
         monkeypatch.setattr(agent_mod, "db_index_problems", lambda: [])
+        monkeypatch.setattr(agent_mod, "poolA_exact_problem", lambda: None)
         monkeypatch.setattr(
             agent_mod, "_resolve_charge",
             lambda *a, **k: (_ for _ in ()).throw(RuntimeError("reached _resolve_charge -- check did not short-circuit, as expected when both indexes are present")),
@@ -662,6 +931,31 @@ class TestHarnessRagNodeStopsAtStartWhenIndexMissing:
         assert "dataset_9mer.npy" in state["error"]
         assert state["status"] == "failed"
 
+    def test_missing_exact_match_corpus_raises_before_any_rag_call(self, monkeypatch):
+        import backend.novelty as novelty_mod
+        import harness.graph as graph_mod
+
+        monkeypatch.setattr(novelty_mod, "novelty_mode_on", lambda: True)
+        monkeypatch.setattr(novelty_mod, "db_index_problems", lambda: [])
+        monkeypatch.setattr(
+            novelty_mod, "poolA_exact_problem",
+            lambda: "data/novelty_corpus/stage2b/fasta/poolA.faa",
+        )
+        monkeypatch.setattr(
+            graph_mod, "rag_retrieval_tool",
+            type("X", (), {"invoke": staticmethod(
+                lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not call RAG/LLM tools"))
+            )})(),
+        )
+
+        state = self._state()
+        with pytest.raises(RuntimeError, match="novelty exact-match corpus unavailable"):
+            graph_mod.rag_node(state)
+
+        assert "novelty exact-match corpus unavailable" in state["error"]
+        assert "poolA.faa" in state["error"]
+        assert state["status"] == "failed"
+
     def test_mode_off_proceeds_past_the_check(self, monkeypatch):
         import backend.novelty as novelty_mod
         import harness.graph as graph_mod
@@ -679,12 +973,32 @@ class TestHarnessRagNodeStopsAtStartWhenIndexMissing:
         with pytest.raises(RuntimeError, match="reached RAG retrieval"):
             graph_mod.rag_node(state)
 
+    def test_mode_off_proceeds_even_with_real_missing_exact_match_file(self, monkeypatch, tmp_path):
+        """Harness-path equivalent of the same guarantee: NOVELTY_MODE is
+        genuinely left unset and NOVELTY_POOLA_FASTA points at a real,
+        nonexistent file, with novelty_mode_on itself not mocked."""
+        import harness.graph as graph_mod
+
+        assert "NOVELTY_MODE" not in os.environ
+        monkeypatch.setenv("NOVELTY_POOLA_FASTA", str(tmp_path / "missing_poolA.faa"))
+        monkeypatch.setattr(
+            graph_mod, "rag_retrieval_tool",
+            type("X", (), {"invoke": staticmethod(
+                lambda *a, **k: (_ for _ in ()).throw(RuntimeError("reached RAG retrieval -- check did not short-circuit, as expected when mode is off"))
+            )})(),
+        )
+
+        state = self._state()
+        with pytest.raises(RuntimeError, match="reached RAG retrieval"):
+            graph_mod.rag_node(state)
+
     def test_both_present_proceeds_past_the_check(self, monkeypatch):
         import backend.novelty as novelty_mod
         import harness.graph as graph_mod
 
         monkeypatch.setattr(novelty_mod, "novelty_mode_on", lambda: True)
         monkeypatch.setattr(novelty_mod, "db_index_problems", lambda: [])
+        monkeypatch.setattr(novelty_mod, "poolA_exact_problem", lambda: None)
         monkeypatch.setattr(
             graph_mod, "rag_retrieval_tool",
             type("X", (), {"invoke": staticmethod(
@@ -700,7 +1014,7 @@ class TestHarnessRagNodeStopsAtStartWhenIndexMissing:
 # == Step I: hand-computed charge/hydrophobic/GRAVY helper checks ===========
 # backend.novelty.HYDRO_AA was corrected (2026-11-27) to novelty_corpus.md's
 # canonical A,I,L,M,F,W,V (no C, no Y) -- was A,I,L,M,F,W,V,C from
-# novelty_filter.md Phase 1. Imported directly now rather than duplicated
+# novelty_filter.md. Imported directly now rather than duplicated
 # locally, since the two sets no longer disagree.
 from backend.novelty import CHARGE_AA as _CORPUS_CHARGE_AA
 from backend.novelty import HYDRO_AA as _CORPUS_HYDRO_AA

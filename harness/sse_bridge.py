@@ -169,12 +169,11 @@ def _build_final_event(state: dict, elapsed: float) -> dict:
             "rag_sequences": [ex["sequence"] for ex in rag_examples[:3]],
             "plddt_score": state.get("plddt_score"),
             "helix_pct": state.get("helix_pct"),
-            # Frontend redesign Phase 2 decision 2 (frontend_phase2_decisions.md)
-            # — closes the harness/legacy Structure+Novelty field gap
+            # Closes the harness/legacy Structure+Novelty field gap
             # documented in frontend/AUDIT.md Q17-19.
             "plddt_confidence": state.get("plddt_confidence"),
-            # Phase 8h (frontend_phase8h_structure.md) — real failure-reason
-            # string for StructureViewer's "Structure unavailable: [error]"
+            # Real failure-reason string for StructureViewer's "Structure
+            # unavailable: [error]"
             # state; previously absent on this path (legacy's equivalent is
             # plddt_interp, same name, read by server.py already).
             "plddt_interp": state.get("plddt_interp"),
@@ -185,13 +184,16 @@ def _build_final_event(state: dict, elapsed: float) -> dict:
             # Structure tab's residue strip (confirmed present on
             # dssp_tool's return dict before adding this).
             "ss_string": state.get("ss_string"),
-            # Phase 8c (frontend_phase8c_novelty.md) — harness/graph.py's
-            # post_hoc_node now calls novelty_tool for real (previously
-            # hardcoded None here with a "not wired" comment removed above).
+            # harness/graph.py's post_hoc_node now calls novelty_tool for
+            # real (previously hardcoded None here with a "not wired"
+            # comment removed above).
             "novelty_score": state.get("novelty_score"),
             "closest_match": state.get("closest_match"),
             "novelty_label": state.get("novelty_label"),
             "novelty_source": state.get("novelty_source"),
+            # Additive, None when NOVELTY_SCREEN="0" (on by default now)
+            # or no sequence.
+            "novelty_screen": state.get("novelty_screen"),
             "status": state.get("status", "unknown"),
             "thread_id": state.get("_thread_id"),
             # {operation_type: {count, improvements, avg_delta}} from

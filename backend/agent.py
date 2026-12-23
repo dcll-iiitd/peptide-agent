@@ -12,9 +12,11 @@ from typing import Optional
 from . import models
 from .novelty import (
     _unchecked_override_on, _warn_missing_index_once, build_reference_set,
-    db_index_problems, is_copy_like, novelty_break, novelty_mode_on, shares_db_kmer,
+    db_index_problems, is_copy_like, novelty_break, novelty_mode_on, poolA_exact_problem,
+    shares_db_kmer,
 )
 from .rulebook import validate_sequence, rulebook_score, HYDROPHOBIC_AAS
+from .class_windows import windows_for_task
 from .peptide_bleu import peptide_metric, score_components, ACTIVITY_WEIGHTS
 from .prompt_builder import build_prompt, get_system_prompt, _resolve_charge
 from .trace_logger import TraceLogger
@@ -532,6 +534,28 @@ class PepForgeAgent:
                     rag_sequences=[], error=reason,
                 )
 
+            # Same upfront-stop pattern as the 9-mer index check above,
+            # for the separate exact-Pool-A-match corpus -- no
+            # NOVELTY_ALLOW_UNCHECKED escape here (see is_copy_like's
+            # exact-match block in backend/novelty.py for why), so this
+            # always hard-stops when the file is missing/unreadable,
+            # independent of the override.
+            exact_problem = poolA_exact_problem()
+            if exact_problem:
+                reason = f"novelty exact-match corpus unavailable: {exact_problem}"
+                logger.error("[novelty] %s -- stopping before generation", reason)
+                if on_attempt:
+                    on_attempt(AttemptLog(
+                        n=0, sequence='', score=None, issues=[reason], passed=False,
+                        mode='error', weakest='', delta_score=0.0,
+                    ))
+                return AgentResult(
+                    sequence='', score=None, rulebook_score=0.0, components={}, rulebook={},
+                    iterations=0, trace=[{"mode": "error", "issues": [reason]}],
+                    time_seconds=time.time() - t0, reference_used='', rag_examples_used=0,
+                    rag_sequences=[], error=reason,
+                )
+
         max_retries = task.get('max_retries', self.max_retries)
         threshold   = task.get('threshold', self.threshold)
         activities  = task.get('activities', [])
@@ -593,7 +617,7 @@ class PepForgeAgent:
 
         def score_candidate(seq: str):
             """Return (validation, rb_score, comp, score) for a candidate sequence."""
-            validation = validate_sequence(seq, task)
+            validation = validate_sequence(seq, task, class_windows=windows_for_task(task))
             rb_score = rulebook_score(validation)
             if effective_reference:
                 comp = score_components(effective_reference, seq)
@@ -1078,7 +1102,7 @@ class PepForgeAgent:
                 # reliably) — scored and compared like every other candidate,
                 # so it only wins if it's actually competitive. Skipped under
                 # NOVELTY_MODE: this is exactly the literal-copy mechanism the
-                # novelty filter exists to prevent (novelty_filter.md Phase 0).
+                # novelty filter exists to prevent (see novelty_filter.md).
                 if effective_reference and not novelty_mode_on():
                     try:
                         motif_seq = inject_reference_motif(

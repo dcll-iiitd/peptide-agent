@@ -6,6 +6,14 @@ the top BLAST hit's sequence text, see blast_scorer.py's closest_match_id/
 closest_match_sequence fields) with a FAISS property-space fallback via
 backend/rag/peptide_retriever.py when BLAST itself isn't installed.
 
+A missing/unreadable BLAST *database* is handled differently from BLAST
+not being *installed* -- a missing database reports an explicit
+"unknown" status (_unknown_blast_db_missing)
+rather than falling back to FAISS, since that fallback is a genuinely
+weaker (property-space, not sequence-alignment) mechanism and silently
+substituting it for "the real database couldn't be checked" would hide
+the actual problem.
+
 See .claude/plan/week2.md Task 2 for the spec.
 """
 
@@ -51,10 +59,40 @@ def _lookup_activity_by_sequence(sequence: str) -> str:
         return "unknown"
 
 
-def _blast_path(sequence: str) -> dict | None:
-    from backend.blast_scorer import assess_novelty
+def _blast_db_missing(result: dict) -> bool:
+    """True when blast_scorer.assess_novelty()'s result reflects
+    specifically a missing/unreadable BLAST database -- blast_available
+    is True (the blastp binary is installed) but db_exists is False.
+    Distinct from "BLAST not installed" (blast_available False), which
+    still falls back to FAISS unchanged -- see assess_novelty_detailed."""
+    return bool(result.get("blast_available")) and not result.get("db_exists")
 
-    result = assess_novelty(sequence)
+
+def _unknown_blast_db_missing(result: dict) -> dict:
+    """A missing BLAST database must report an explicit unknown status, never
+    silently degrade to the FAISS property-space fallback -- that would
+    look like a genuine (if weaker) check instead of "the configured
+    database couldn't be checked at all". is_novel is None, not True/
+    False, for the same reason _faiss_fallback's own missing-index branch
+    uses None: "unchecked" must never look like a real "novel" result."""
+    return {
+        "similarity": None,
+        "novelty_label": "unknown",
+        "closest_match": "",
+        "closest_length": 0,
+        "closest_charge": 0,
+        "closest_activity": "unknown",
+        "is_novel": None,
+        "database": DATABASE_NAME,
+        "source": "blast",
+        "error": result.get("error"),
+    }
+
+
+def _blast_path(result: dict) -> dict | None:
+    """Build the detailed badge dict from blast_scorer.assess_novelty()'s
+    result (already computed by the caller, which also decides what a
+    None return means -- see assess_novelty_detailed)."""
     if result.get("error") is not None or result.get("similarity_score") is None:
         return None
 
@@ -96,7 +134,6 @@ def _faiss_fallback(sequence: str) -> dict:
     only because BLAST itself isn't available; it is not comparable to
     BLAST's identity*coverage score.
     """
-    from backend.rag.peptide_retriever import search_similar_peptides
     from harness.descriptor import calculate_descriptors
 
     d = calculate_descriptors(sequence)
@@ -107,7 +144,32 @@ def _faiss_fallback(sequence: str) -> dict:
         "length": d.length,
         "activities": [],
     }
-    neighbors = search_similar_peptides(task, top_k=1)
+
+    # backend.rag.peptide_retriever's change made a missing/unreadable
+    # retrieval index raise (instead of silently rebuilding from the full
+    # Pool A + Pool B dataset) -- that
+    # exception would otherwise reach assess_novelty_detailed's own
+    # except-handler path (which calls _faiss_fallback a second time,
+    # unguarded) and escape uncaught. An explicit error status here is the
+    # fail-closed signal, never a value that looks like a genuine "novel".
+    try:
+        from backend.rag.peptide_retriever import search_similar_peptides
+
+        neighbors = search_similar_peptides(task, top_k=1)
+    except Exception as exc:
+        return {
+            "similarity": None,
+            "novelty_label": "unknown",
+            "closest_match": "",
+            "closest_length": 0,
+            "closest_charge": 0,
+            "closest_activity": "unknown",
+            "is_novel": None,
+            "database": DATABASE_NAME,
+            "source": "faiss_fallback",
+            "error": f"retrieval index unavailable: {exc}",
+        }
+
     if not neighbors:
         return {
             "similarity": None,
@@ -146,6 +208,14 @@ def assess_novelty_detailed(sequence: str) -> dict:
     backend/blast_scorer.assess_novelty()).
     Step 2: If BLAST isn't installed/available, fall back to a FAISS
     property-space nearest-neighbor lookup via peptide_retriever.py.
+
+    A missing/unreadable BLAST *database* (blast_available True,
+    db_exists False) is a different situation from BLAST not being
+    *installed* at all (blast_available
+    False) -- only the latter still falls back to FAISS. A missing
+    database reports an explicit unknown status instead (see
+    _unknown_blast_db_missing) so it isn't silently mistaken for a
+    genuine FAISS-based check.
     """
     if not sequence:
         return {
@@ -161,12 +231,18 @@ def assess_novelty_detailed(sequence: str) -> dict:
         }
 
     try:
-        from backend.blast_scorer import _check_blast_available
+        from backend.blast_scorer import _check_blast_available, assess_novelty
 
-        if _check_blast_available():
-            result = _blast_path(sequence)
-            if result is not None:
-                return result
+        if not _check_blast_available():
+            return _faiss_fallback(sequence)
+
+        blast_result = assess_novelty(sequence)
+        if _blast_db_missing(blast_result):
+            return _unknown_blast_db_missing(blast_result)
+
+        result = _blast_path(blast_result)
+        if result is not None:
+            return result
         return _faiss_fallback(sequence)
     except Exception:
         return _faiss_fallback(sequence)

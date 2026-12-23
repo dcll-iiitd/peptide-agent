@@ -337,17 +337,16 @@ class TestSingleSourceOfTruth:
     """No module in backend/ or harness/ may define its own hydrophobic
     set -- aa_tables.py is the only source. backend/peptide_bleu.py is the
     one allowed exception until Stage 3. backend/rag/peptide_retriever.py
-    is also exempted here (Step D3): it still defines its own HYDRO_AA =
-    set('LIVFWMAYC'), by explicit instruction left untouched pending the
-    FAISS audit (how many of the 105,510 dataset rows' hydro% actually
-    differ between the old and canonical sets, and whether the live index
-    is a stale pre-built file on disk vs rebuilt from this function) --
-    see the Step D3 report, not this test file, for that audit's results."""
+    was exempted here too (Step D3: it defined its own HYDRO_AA =
+    set('LIVFWMAYC')), but Stage 2 (.claude/updates/
+    stage2_aa_tables_consistency.md) made _compute_properties() call
+    aa_tables.net_charge/hydrophobic_pct directly, so the exemption no
+    longer applies."""
 
     HISTORICAL_LITERALS = (
         "AVILMFYW", "AILMFWVC", "LIVFWMAYC", "AILMFWV",
     )
-    ALLOWED_EXCEPTIONS = {"backend/peptide_bleu.py", "backend/rag/peptide_retriever.py"}
+    ALLOWED_EXCEPTIONS = {"backend/peptide_bleu.py"}
     SOURCE_OF_TRUTH = {"backend/aa_tables.py"}
 
     def test_no_stray_hydrophobic_literals(self):
@@ -370,7 +369,7 @@ class TestSingleSourceOfTruth:
 # ── one definition for charge/length/hydrophobic classes (T7) ──────────────
 
 class TestClassLabelSingleSource:
-    """T7 (11 Dec 2026, Deeksha): sir's bands (charge_classes/
+    """T7 (11 Dec 2026): the bands (charge_classes/
     length_classes/hydrophobic_classes in backend/rulebook.py) are the
     only charge/length classifier in the repo. backend/rulebook.py's own
     former CHARGE_CLASS_THRESHOLDS/LENGTH_CLASS_THRESHOLDS/_charge_class/

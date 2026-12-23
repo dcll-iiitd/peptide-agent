@@ -2,12 +2,19 @@
 Searches the local peptide dataset for sequences similar to task properties.
 Uses FAISS for fast vector similarity search.
 SAFE: fails silently if the dataset/faiss/numpy/pandas aren't available.
-Never blocks generation.
+Never blocks generation (both call sites -- backend/agent.py's ATTEMPT-1
+RAG call and harness/tools.py's rag_retrieval_tool -- already wrap
+search_similar_peptides()/get_retriever() in a try/except that degrades to
+an empty examples list; see the note on PeptideRetriever._load() below
+for the one exception to "never blocks", which that existing safety net
+still absorbs).
 """
 
 from __future__ import annotations
 import os
 import pickle
+
+from .. import aa_tables
 
 try:
     import numpy as np
@@ -21,18 +28,30 @@ except ImportError:
 # Dataset path - can be overridden by env var. Real on-disk file in this repo
 # is data/peptides.csv (sequence + 13 binary activity columns), not the
 # "peptides_dataset.csv" name assumed elsewhere - corrected here.
+# Only used by _build() now -- a fallback gated behind
+# PEPTIDE_ALLOW_FULL_DATASET=1 (see below), not the default path.
 DATASET_PATH = os.environ.get(
     "PEPTIDE_DATASET_PATH",
     "data/peptides.csv"
 )
+# Rule: default retrieval index/meta are now the frozen Pool A-only
+# index (data/stage2/step4_final/params.json has the full build
+# provenance/sha256, including the indexed peptide count) -- not the
+# combined Pool A + Pool B dataset. Env overrides still work exactly as
+# before.
 INDEX_PATH = os.environ.get(
     "PEPTIDE_INDEX_PATH",
-    "data/peptide_index.faiss"
+    "data/stage2/step4_final/peptide_index_poolA.faiss"
 )
 META_PATH = os.environ.get(
     "PEPTIDE_META_PATH",
-    "data/peptide_index_meta.pkl"
+    "data/stage2/step4_final/peptide_index_poolA_meta.pkl"
 )
+# Opt-in only: rebuilding from the full dataset (DATASET_PATH, Pool A +
+# Pool B) happens only if this is "1" -- never silently, since Pool B
+# must stay independent of generation and RAG examples feed straight
+# into the Attempt-1 prompt.
+ALLOW_FULL_DATASET_ENV = "PEPTIDE_ALLOW_FULL_DATASET"
 
 # Activity columns in the dataset
 ACTIVITY_COLS = [
@@ -42,16 +61,11 @@ ACTIVITY_COLS = [
     "signal-peptide", "toxic",
 ]
 
-CHARGE_AA  = {'K': 1, 'R': 1, 'D': -1, 'E': -1}
-HYDRO_AA   = set('LIVFWMAYC')
-
-
 def _compute_properties(sequence: str) -> tuple:
-    """Compute charge and hydrophobicity from sequence using same logic as rulebook."""
-    seq    = sequence.upper()
-    charge = sum(CHARGE_AA.get(aa, 0) for aa in seq)
-    hydro  = 100 * sum(1 for aa in seq if aa in HYDRO_AA) / max(len(seq), 1)
-    return charge, hydro
+    """Compute charge and hydrophobicity from sequence via aa_tables, the
+    same tables the server's FAISS index and rulebook gate use."""
+    seq = sequence.upper()
+    return aa_tables.net_charge(seq), aa_tables.hydrophobic_pct(seq)
 
 
 def _row_to_vector(row) -> "np.ndarray":
@@ -112,12 +126,17 @@ class PeptideRetriever:
         self._load()
 
     def _load(self):
-        """Load pre-built index or build from scratch."""
+        """Load the pre-built (frozen Pool A, by default) index. Never
+        silently falls back to rebuilding from the full dataset --
+        that would reintroduce Pool B into RAG examples with no visible
+        signal that it happened. A missing/unreadable index raises,
+        naming both files, unless PEPTIDE_ALLOW_FULL_DATASET=1 is set, in
+        which case a loud warning prints and _build() runs instead."""
         if not _DEPS_OK:
             print("[RAG] numpy/pandas not installed. RAG disabled.")
             return
 
-        # Try loading pre-built index first (fast)
+        # Try loading the configured index first (fast path).
         if os.path.exists(INDEX_PATH) and os.path.exists(META_PATH):
             try:
                 import faiss
@@ -128,10 +147,25 @@ class PeptideRetriever:
                 print(f"[RAG] Loaded index: {self._index.ntotal} peptides")
                 return
             except Exception as e:
-                print(f"[RAG] Could not load pre-built index: {e}")
+                print(f"[RAG] Could not load configured index ({e}).")
 
-        # Build from scratch
-        self._build()
+        if os.environ.get(ALLOW_FULL_DATASET_ENV, "0") == "1":
+            print(
+                "=" * 70 + "\n"
+                f"[RAG] WARNING: {ALLOW_FULL_DATASET_ENV}=1 -- {INDEX_PATH} / "
+                f"{META_PATH} is missing or unreadable. Rebuilding from the "
+                f"full dataset ({DATASET_PATH}), which may include Pool B. "
+                "Do not use this override for a real run.\n" + "=" * 70
+            )
+            self._build()
+            return
+
+        raise RuntimeError(
+            f"[RAG] Retrieval index unavailable: {INDEX_PATH} / {META_PATH} "
+            "missing or unreadable. Not rebuilding from the full dataset by "
+            f"default (would silently reintroduce Pool B). Set "
+            f"{ALLOW_FULL_DATASET_ENV}=1 to allow an explicit, warned rebuild."
+        )
 
     def _build(self):
         """Build FAISS index from CSV dataset."""

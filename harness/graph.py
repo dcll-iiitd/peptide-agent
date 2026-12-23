@@ -16,6 +16,7 @@ pure/stateless helper like extract_sequence/deterministic_edit, imported
 directly) — never duplicated here.
 """
 
+import os
 import uuid
 
 from langgraph.graph import END, START, StateGraph
@@ -91,6 +92,7 @@ def rag_node(state: AgentState) -> dict:
     # of which continue to communicate via returned deltas only.
     from backend.novelty import (
         _unchecked_override_on, _warn_missing_index_once, db_index_problems, novelty_mode_on,
+        poolA_exact_problem,
     )
 
     if novelty_mode_on():
@@ -103,6 +105,16 @@ def rag_node(state: AgentState) -> dict:
             _warn_missing_index_once(problems)
         elif problems:
             reason = f"novelty index unavailable: {'; '.join(problems)}"
+            state["error"] = reason
+            state["status"] = "failed"
+            raise RuntimeError(reason)
+
+        # Same upfront-stop for the separate exact-Pool-A-match corpus --
+        # no NOVELTY_ALLOW_UNCHECKED escape here (see is_copy_like's
+        # exact-match block in backend/novelty.py for why).
+        exact_problem = poolA_exact_problem()
+        if exact_problem:
+            reason = f"novelty exact-match corpus unavailable: {exact_problem}"
             state["error"] = reason
             state["status"] = "failed"
             raise RuntimeError(reason)
@@ -141,7 +153,7 @@ def _apply_novelty_break(sequence: str, state: AgentState, task: dict) -> str:
     No-op (returns sequence unchanged) when NOVELTY_MODE is off, or when
     there's no reference material to compare against — same single
     transformation applied after generate_node and after edit_node, no
-    candidate batch (novelty_filter.md Phase 2, item 4)."""
+    candidate batch (see novelty_filter.md)."""
     if not sequence:
         return sequence
 
@@ -328,7 +340,7 @@ def track_best_node(state: AgentState) -> dict:
     # counted as a non-improving ("stuck") lap so the edit_stuck escalation
     # tiers kick in on the next iteration instead of the run accepting it.
     #
-    # novelty_filter.md Phase 2, item 3: this now goes through
+    # Per novelty_filter.md, this now goes through
     # backend.novelty.is_copy_like — the same exact-copy/RAG-copy check as
     # before (verified live 2026-10-14, see the original bug-fix note this
     # replaced), plus is_repetitive (newly ported here; previously only
@@ -360,11 +372,10 @@ def track_best_node(state: AgentState) -> dict:
 
     diagnostic = state["current_diagnostic"]
     components = state.get("current_components") or {}
-    # NOVELTY_MODE on: skip NGRAM_FLOOR specifically (novelty_filter.md
-    # Phase 2, item 3) — a floor that demands literal n-gram overlap with
-    # the reference contradicts the novelty objective. BLOSUM_FLOOR stays
-    # required either way; Phase 0 found no evidence it forces overlap the
-    # same way.
+    # NOVELTY_MODE on: skip NGRAM_FLOOR specifically (see novelty_filter.md)
+    # — a floor that demands literal n-gram overlap with the reference
+    # contradicts the novelty objective. BLOSUM_FLOOR stays required
+    # either way; no evidence was found that it forces overlap the same way.
     clears_floors = (
         (novelty_mode_on() or components.get("ngram_bleu", 1.0) >= NGRAM_FLOOR)
         and components.get("blosum", 1.0) >= BLOSUM_FLOOR
@@ -676,7 +687,7 @@ def post_hoc_node(state: AgentState) -> dict:
 
     status = "complete" if (state["best_passing"] is not None) else "failed"
 
-    # Phase 8c (frontend_phase8c_novelty.md) — novelty_tool wraps
+    # novelty_tool wraps
     # harness/novelty.py's assess_novelty_detailed(): BLAST against the
     # local 105K DB, falling back to a FAISS property-space nearest
     # neighbor if BLAST isn't installed. Never raises (catches internally,
@@ -688,6 +699,23 @@ def post_hoc_node(state: AgentState) -> dict:
     novelty_label = novelty_result.get("novelty_label")
     novelty_source = novelty_result.get("source")
 
+    # Additive only, same pattern as novelty_tool above: computed once,
+    # here, after track/route_after_track has already decided to stop
+    # (post_hoc's only outgoing edge is -> output_guardrail -> END,
+    # nothing routes back to generate/score/edit/track). On by default
+    # now -- any value other than "0" enables it, "0" disables. screen()
+    # runs a full blastp pass against the larger
+    # combined_v2 db, measured locally at ~1-2s per call; a missing index
+    # inside it fails closed to a status string rather than raising, so
+    # this never blocks post_hoc_node from completing.
+    novelty_screen = None
+    if os.environ.get("NOVELTY_SCREEN", "1") != "0" and sequence:
+        try:
+            from backend.novelty_screen import screen
+            novelty_screen = screen(sequence)
+        except Exception:
+            novelty_screen = None
+
     return {
         "plddt_score": plddt_score,
         "helix_pct": helix_pct,
@@ -697,13 +725,11 @@ def post_hoc_node(state: AgentState) -> dict:
         # esmfold_tool's actual keys are "pdb"/"confidence" (verified against
         # backend/esmfold_scorer.py's get_plddt() return dict directly) — not
         # "pdb_string"/"confidence_label" as frontend_phase2_decisions.md's
-        # sketch named them. Stored here under the new state field names the
-        # plan specifies; only the *source* keys read from plddt_result
-        # needed correcting.
+        # sketch named them. Stored here under the new state field names;
+        # only the *source* keys read from plddt_result needed correcting.
         "pdb_string": pdb,
         "plddt_confidence": plddt_result.get("confidence"),
-        # Phase 8h (frontend_phase8h_structure.md) — same key
-        # ("interpretation") backend/esmfold_scorer.py's get_plddt() already
+        # Same key ("interpretation") backend/esmfold_scorer.py's get_plddt() already
         # uses for both the success and _empty(error) failure paths (legacy
         # path's server.py already reads this into plddt_interp); harness
         # previously dropped it entirely, leaving no real reason string for
@@ -713,6 +739,7 @@ def post_hoc_node(state: AgentState) -> dict:
         "closest_match": closest_match,
         "novelty_label": novelty_label,
         "novelty_source": novelty_source,
+        "novelty_screen": novelty_screen,
         "status": status,
     }
 

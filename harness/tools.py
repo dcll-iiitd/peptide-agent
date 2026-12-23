@@ -76,9 +76,10 @@ def rulebook_tool(sequence: str, task: dict) -> dict:
     (0-1, deducts 0.2 per issue) from rulebook_score().
     """
     try:
+        from backend.class_windows import windows_for_task
         from backend.rulebook import rulebook_score, validate_sequence
 
-        validation = validate_sequence(sequence, task)
+        validation = validate_sequence(sequence, task, class_windows=windows_for_task(task))
         validation["score"] = rulebook_score(validation)
         return validation
     except Exception as e:

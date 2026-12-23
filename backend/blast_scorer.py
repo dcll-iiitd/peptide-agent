@@ -24,8 +24,22 @@ DATASET_PATH = os.environ.get(
 )
 BLAST_DB_PATH = os.environ.get(
     "BLAST_DB_PATH",
-    "data/blast_db/known_peptides_db"
+    "data/novelty_corpus/stage2b/blastdb/combined_v2/combined_v2"
 )
+# _lookup_fasta_sequence's primary read is {BLAST_DB_PATH}.fasta --
+# combined_v2.faa is expected to be copied next to the db under that
+# name, but this fallback means a teammate who hasn't made that copy yet
+# still gets closest_match_sequence resolved.
+COMBINED_V2_FASTA_FALLBACK = "data/novelty_corpus/stage2b/fasta/combined_v2.faa"
+
+# Rule: for short peptides, mark them as Known only if the entire
+# sequence matches exactly. Short means strictly shorter than this
+# threshold -- the same boundary backend/rulebook.py's LENGTH_BANDS
+# already uses for its "very_short" band (not a new judgment call here);
+# kept as its own constant rather than importing rulebook.py so this
+# module stays independent of it, per "one named constant so it can
+# change in one place."
+SHORT_PEPTIDE_LEN_THRESHOLD = 9
 
 VALID_AA = set("ACDEFGHIKLMNPQRSTVWY")
 
@@ -150,6 +164,13 @@ def assess_novelty(
     LOW similarity score = novel peptide (good)
     HIGH similarity score = already known peptide (not novel)
 
+    For sequences shorter than SHORT_PEPTIDE_LEN_THRESHOLD, "known" is only ever
+    returned for a genuine exact whole-sequence match (checked against
+    the combined corpus via backend.novelty_screen.containment(), not
+    BLAST's own cutoff) -- a high-scoring but non-exact short-peptide hit
+    is stepped down one label instead. Sequences at or above the
+    threshold are unaffected; the 0.95/0.70/0.40 cutoffs are unchanged.
+
     SAFE: Always returns dict. Never raises. Never blocks generation.
 
     Returns:
@@ -161,6 +182,11 @@ def assess_novelty(
             blast_available:    bool
             db_exists:          bool
             error:              None or error string
+            closest_match_id:   top hit's header id (e.g. "PoolA|row123") or None
+            closest_match_sequence: resolved sequence text or None (no hit, or
+                                 neither {BLAST_DB_PATH}.fasta nor
+                                 COMBINED_V2_FASTA_FALLBACK could be read)
+            closest_match_source: header id's "|"-prefix (e.g. "PoolA") or None
         }
     """
     if not sequence or not is_natural(sequence):
@@ -173,10 +199,14 @@ def assess_novelty(
         )
 
     if not _db_exists():
-        print("[BLAST] DB not found — building now...")
-        success = build_blast_db()
-        if not success:
-            return _empty("Could not build BLAST database")
+        # BLAST_DB_PATH defaults to the frozen combined_v2 db (Pool A +
+        # Pool B + AMPSphere + UniProt), built outside this repo -- silently
+        # auto-building a *different* db (build_blast_db() only ever
+        # builds from DATASET_PATH/peptides.csv) at that same path would
+        # make a stale/wrong database look like the real combined_v2 one.
+        # "Missing database... explicit status, never 'novel'": fail
+        # closed here instead.
+        return _empty(f"BLAST database not found at {BLAST_DB_PATH}")
 
     query_path = None
     out_path = None
@@ -242,8 +272,15 @@ def assess_novelty(
                 top_id = str(rows_sorted[0]["sseqid"])
 
         top_score = scores[0] if scores else 0.0
+        fasta_path = _resolve_closest_match_fasta()
         closest_sequence = (
-            _lookup_fasta_sequence(f"{BLAST_DB_PATH}.fasta", top_id) if top_id else None
+            _lookup_fasta_sequence(fasta_path, top_id) if (top_id and fasta_path) else None
+        )
+        # combined_v2 headers are "PoolA|row<N>", "PoolB|row<N>",
+        # "AMPSphere|...", "UniProt|..." -- show the source (first field)
+        # alongside the closest match.
+        closest_source = (
+            top_id.split("|", 1)[0] if (top_id and "|" in top_id) else None
         )
 
         # Novelty label
@@ -275,6 +312,41 @@ def assess_novelty(
                 f"novel peptide with minimal database overlap"
             )
 
+        # Rule: for short peptides, mark them as Known only if the entire
+        # sequence matches exactly. BLAST's own cutoff-based label is
+        # unreliable at this length (blastp-short/PAM30/word_size 2 with
+        # evalue 10 is loose enough that a >=0.95 top hit doesn't
+        # guarantee a true whole-sequence copy, and can even pick a
+        # different source than the one actually holding the identical
+        # copy -- the "badge showed PoolA|row552 while the identical copy
+        # was PoolB|row14" case this fixes). Overrides label/identity/
+        # closest_match only for the exact-match case; BLAST's own
+        # all_scores/db_exists/etc. are untouched either way.
+        if len(sequence) < SHORT_PEPTIDE_LEN_THRESHOLD:
+            checked, identical = _screen_identical_match(sequence)
+            if not checked:
+                return _empty(
+                    "Exact-match corpus unavailable for short-peptide check "
+                    f"(sequence shorter than {SHORT_PEPTIDE_LEN_THRESHOLD} aa)"
+                )
+            if identical:
+                label = "known"
+                top_score = 1.0
+                top_id = identical["id"]
+                closest_sequence = sequence.upper()
+                closest_source = identical["source"]
+                interp = (
+                    f"Exact whole-sequence match in {closest_source} "
+                    f"({top_id}) -- short peptide ({len(sequence)} aa), identity 1.0"
+                )
+            elif label == "known":
+                label = "similar"
+                interp = (
+                    f"Stepped down from 'known' to 'similar': short peptide "
+                    f"({len(sequence)} aa) has a high-scoring BLAST hit "
+                    "but no exact whole-sequence match in the combined database"
+                )
+
         return {
             "similarity_score": round(top_score, 4),
             "all_scores": scores,
@@ -285,6 +357,7 @@ def assess_novelty(
             "error": None,
             "closest_match_id": top_id,
             "closest_match_sequence": closest_sequence,
+            "closest_match_source": closest_source,
         }
 
     except subprocess.TimeoutExpired:
@@ -298,6 +371,58 @@ def assess_novelty(
                     os.unlink(path)
                 except Exception:
                     pass
+
+
+def _screen_identical_match(sequence: str) -> tuple[bool, dict | None]:
+    """Looks up whether `sequence` is an exact whole-sequence match
+    against the combined corpus (Pool A, Pool B, AMPSphere,
+    UniProt), by reusing backend.novelty_screen.containment()'s
+    "identical" field -- the same per-source exact-match check the
+    post-generation screen already computes (load_resources() caches the
+    parsed corpus at module level, so this does not add a second index;
+    it's the same cache screen() already warms).
+
+    Returns (checked, match). checked is False only when the corpus
+    itself (combined_v2.faa) couldn't be read -- callers must fail closed
+    in that case, never trust the BLAST-cutoff label. When checked is
+    True, match is the first identical-match dict ({"id", "source"}) if
+    any source has one, else None (genuinely no exact match). Never
+    raises -- a failure to even import/call the screening module counts
+    as "could not check" (checked=False), same as a missing fasta.
+    """
+    try:
+        from .novelty_screen import containment, load_resources
+
+        resources = load_resources()
+        if resources.get("fasta_problem"):
+            return False, None
+
+        result = containment(sequence, resources)
+        identical = result.get("identical")
+        if not identical:
+            return True, None
+        # identical is {source: {"id", "source"}, ...} -- a query
+        # identical in more than one source is rare but not impossible;
+        # which to prefer isn't specified, so the first
+        # (dict insertion order, i.e. whichever source's record the
+        # corpus scan reached first) is the least surprising choice.
+        first_source = next(iter(identical))
+        return True, identical[first_source]
+    except Exception:
+        return False, None
+
+
+def _resolve_closest_match_fasta() -> str | None:
+    """{BLAST_DB_PATH}.fasta is the primary location _lookup_fasta_sequence
+    reads from; falls back to COMBINED_V2_FASTA_FALLBACK if that's
+    missing. Returns None if neither exists --
+    callers must treat that as "sequence unresolvable", not "no hit"."""
+    primary = f"{BLAST_DB_PATH}.fasta"
+    if os.path.exists(primary):
+        return primary
+    if os.path.exists(COMBINED_V2_FASTA_FALLBACK):
+        return COMBINED_V2_FASTA_FALLBACK
+    return None
 
 
 def _lookup_fasta_sequence(fasta_path: str, header_id: str) -> str | None:
@@ -327,6 +452,7 @@ def _empty(error: str) -> dict:
         "error": error,
         "closest_match_id": None,
         "closest_match_sequence": None,
+        "closest_match_source": None,
     }
 
 
