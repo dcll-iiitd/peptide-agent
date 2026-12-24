@@ -177,6 +177,12 @@ def _build_final_event(state: dict, elapsed: float) -> dict:
             # state; previously absent on this path (legacy's equivalent is
             # plddt_interp, same name, read by server.py already).
             "plddt_interp": state.get("plddt_interp"),
+            # ESMFold local-service plan, step 5: same provenance fields
+            # added to the legacy path's final result dict.
+            "esmfold_model": state.get("esmfold_model"),
+            "esmfold_revision": state.get("esmfold_revision"),
+            "esmfold_weights_sha256": state.get("esmfold_weights_sha256"),
+            "plddt_scale": state.get("plddt_scale"),
             "pdb_string": state.get("pdb_string"),
             "sheet_pct": state.get("sheet_pct"),
             "coil_pct": state.get("coil_pct"),

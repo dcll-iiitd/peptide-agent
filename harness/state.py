@@ -127,6 +127,13 @@ class AgentState(TypedDict):
     # key legacy's plddt_interp already surfaces); was previously dropped
     # entirely on this path.
     plddt_interp: Optional[str]
+    # ESMFold local-service plan, step 5: provenance recorded in the same
+    # place the other run settings/outcomes (plddt_score, etc.) live.
+    # None whenever plddt_score is None (service unset/unreachable/failed).
+    esmfold_model: Optional[str]
+    esmfold_revision: Optional[str]
+    esmfold_weights_sha256: Optional[str]
+    plddt_scale: Optional[str]
     sheet_pct: Optional[float]
     coil_pct: Optional[float]
     novelty_label: Optional[str]
@@ -204,6 +211,10 @@ def create_initial_state(**overrides) -> AgentState:
         "pdb_string": None,
         "plddt_confidence": None,
         "plddt_interp": None,
+        "esmfold_model": None,
+        "esmfold_revision": None,
+        "esmfold_weights_sha256": None,
+        "plddt_scale": None,
         "sheet_pct": None,
         "coil_pct": None,
         "novelty_label": None,

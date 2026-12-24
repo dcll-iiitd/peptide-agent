@@ -191,16 +191,27 @@ async def _generate_stream(req: GenerateRequest) -> AsyncIterator[dict]:
                 final["result"]["plddt_passes"]     = plddt.get("passes", False)
                 final["result"]["plddt_interp"]     = plddt.get("interpretation")
                 final["result"]["plddt_pdb"]        = plddt.get("pdb")
+                # ESMFold local-service plan, step 5: record provenance in
+                # the same result dict the other run settings/outcomes
+                # (reference_used, rag_examples_used, etc.) already live in.
+                final["result"]["esmfold_model"]          = plddt.get("model")
+                final["result"]["esmfold_revision"]        = plddt.get("revision")
+                final["result"]["esmfold_weights_sha256"]  = plddt.get("weights_sha256")
+                final["result"]["plddt_scale"]              = plddt.get("plddt_scale")
             else:
                 final["result"]["plddt_score"] = final["result"]["plddt_confidence"] = None
                 final["result"]["plddt_passes"] = False
                 final["result"]["plddt_interp"] = "No sequence generated"
                 final["result"]["plddt_pdb"] = None
+                final["result"]["esmfold_model"] = final["result"]["esmfold_revision"] = None
+                final["result"]["esmfold_weights_sha256"] = final["result"]["plddt_scale"] = None
         except Exception:
             final["result"]["plddt_score"] = final["result"]["plddt_confidence"] = None
             final["result"]["plddt_passes"] = False
             final["result"]["plddt_interp"] = "pLDDT scoring unavailable"
             final["result"]["plddt_pdb"] = None
+            final["result"]["esmfold_model"] = final["result"]["esmfold_revision"] = None
+            final["result"]["esmfold_weights_sha256"] = final["result"]["plddt_scale"] = None
 
         # ── Structural graph analysis (temporarily disabled — will re-enable in future) ──
         # try:

@@ -106,11 +106,13 @@ def diagnostic_tool(sequence: str, task: dict) -> dict:
 
 @tool
 def esmfold_tool(sequence: str) -> dict:
-    """Fold a peptide sequence with ESMFold and return pLDDT confidence.
+    """Fold a peptide sequence with the local ESMFold service and return
+    pLDDT confidence.
 
     Returns {mean_plddt, per_residue, confidence, passes, interpretation,
-    error, pdb}. mean_plddt is None on any failure (timeout, bad sequence,
-    endpoint down) — this never raises.
+    error, pdb, model, revision, weights_sha256, plddt_scale}. mean_plddt
+    is None on any failure (ESMFOLD_URL unset, service unreachable,
+    timeout, bad sequence, failed fold) — this never raises.
     """
     try:
         from backend.esmfold_scorer import get_plddt

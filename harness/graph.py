@@ -735,6 +735,12 @@ def post_hoc_node(state: AgentState) -> dict:
         # previously dropped it entirely, leaving no real reason string for
         # a failed structure prediction on this path.
         "plddt_interp": plddt_result.get("interpretation"),
+        # ESMFold local-service plan, step 5: same provenance fields added
+        # to the legacy path's final result dict (backend/server.py).
+        "esmfold_model": plddt_result.get("model"),
+        "esmfold_revision": plddt_result.get("revision"),
+        "esmfold_weights_sha256": plddt_result.get("weights_sha256"),
+        "plddt_scale": plddt_result.get("plddt_scale"),
         "novelty_score": novelty_score,
         "closest_match": closest_match,
         "novelty_label": novelty_label,
