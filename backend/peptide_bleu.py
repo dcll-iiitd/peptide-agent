@@ -7,6 +7,8 @@ import math
 from collections import Counter
 from typing import Optional
 
+from .aa_tables import HYDROPHOBIC
+
 # ── Amino acid property tables ──────────────────────────────────────────────
 
 VALID_AAS = set("ACDEFGHIKLMNPQRSTVWY")
@@ -23,8 +25,6 @@ KD_HYDRO = {
     'M': 1.9, 'F': 2.8, 'P': -1.6, 'S': -0.8, 'T': -0.7, 'W': -0.9,
     'Y': -1.3, 'V': 4.2,
 }
-
-HYDROPHOBIC_AAS = set("AVILMFYW")
 
 # Functional group classifications
 POLAR_UNCHARGED = set("STNQ")
@@ -132,6 +132,17 @@ ACTIVITY_WEIGHTS = {
 def _clean(seq: str) -> str:
     return ''.join(c for c in seq.upper() if c in VALID_AAS)
 
+
+def _is_valid_sequence(seq: str) -> bool:
+    """True if, once case is normalized the same way _clean() normalizes
+    it, every non-whitespace character is one of the 20 canonical amino
+    acids. Whitespace is still tolerated/ignored here exactly as before
+    (see Stage 3 peptidebleu_small_fix_plan.md Change 2) -- only a
+    genuinely non-canonical character (a different letter, a digit, "*",
+    "-", etc.) makes a sequence invalid now, instead of being silently
+    stripped by _clean()."""
+    return all(c in VALID_AAS for c in seq.upper() if not c.isspace())
+
 # ── C1: N-gram BLEU ──────────────────────────────────────────────────────────
 
 def _ngram_bleu(ref: str, pred: str, max_n: int = 4) -> float:
@@ -201,7 +212,7 @@ def _functional_group_score(ref: str, pred: str) -> float:
 def _property_distribution_score(ref: str, pred: str) -> float:
     """Compare positional distribution of hydrophobic vs hydrophilic patches."""
     def encode(seq):
-        return [1 if aa in HYDROPHOBIC_AAS else 0 for aa in seq]
+        return [1 if aa in HYDROPHOBIC else 0 for aa in seq]
 
     def window_avg(enc, w=3):
         out = []
@@ -292,6 +303,21 @@ def _blosum_ngram_score(ref: str, pred: str) -> float:
 # ── Main scoring function ────────────────────────────────────────────────────
 
 def score_components(ref: str, pred: str) -> dict:
+    # Stage 3 peptidebleu_small_fix_plan.md Change 2: a character outside
+    # the 20 canonical amino acids (in either sequence) now scores 0.0 for
+    # every component, instead of being silently stripped by _clean()
+    # before scoring. Checked on the raw input, before _clean() runs.
+    if not _is_valid_sequence(ref) or not _is_valid_sequence(pred):
+        return {
+            'ngram_bleu': 0.0,
+            'charge': 0.0,
+            'hydrophobicity': 0.0,
+            'functional_group': 0.0,
+            'property_distribution': 0.0,
+            'structural': 0.0,
+            'blosum': 0.0,
+        }
+
     ref = _clean(ref)
     pred = _clean(pred)
     return {
@@ -332,8 +358,11 @@ def peptide_metric(
     if verbose:
         print(f"Ref:  {ref}")
         print(f"Pred: {pred}")
-        for k, v in comp.items():
-            print(f"  {k:25s}: {v:.4f}  (w={w.get(k[:5], '?')})")
+        if not _is_valid_sequence(ref) or not _is_valid_sequence(pred):
+            print("  INVALID SEQUENCE: contains a character outside ACDEFGHIKLMNPQRSTVWY -- score 0.0")
+        else:
+            for k, v in comp.items():
+                print(f"  {k:25s}: {v:.4f}  (w={w.get(k[:5], '?')})")
         print(f"  {'TOTAL':25s}: {score:.4f}")
 
     return round(score, 4)
@@ -359,7 +388,7 @@ def classify_sequence(seq: str) -> dict:
     seq = _clean(seq)
     charge = sum(CHARGE_MAP.get(aa, 0) for aa in seq)
     hydro = sum(KD_HYDRO.get(aa, 0) for aa in seq) / max(len(seq), 1)
-    hydro_pct = sum(1 for aa in seq if aa in HYDROPHOBIC_AAS) / max(len(seq), 1)
+    hydro_pct = sum(1 for aa in seq if aa in HYDROPHOBIC) / max(len(seq), 1)
     aro_pct = sum(1 for aa in seq if aa in AROMATIC) / max(len(seq), 1)
 
     activity_guess = []
